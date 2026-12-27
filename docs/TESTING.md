@@ -1,0 +1,73 @@
+# Testing and Verification
+
+Run commands from the repository root. The normal automated suite uses synthetic state, protocol and process fixtures. It does not need an ADB server, connected device, or real Platform Tools download.
+
+## Test categories
+
+- **Rust unit and protocol tests** exercise runtime, server, tracker, installer, connectivity and terminal rules with injected state, in-memory streams and controlled local process fixtures.
+- **Frontend unit and mounted component tests** use Vitest, Svelte Testing Library and jsdom. They exercise production state/components against strict synthetic Tauri IPC and event mocks.
+- **Policy scripts** check selected frontend ownership, initialization, terminal and toast contracts without starting Tauri or ADB.
+- **Cross-compilation** checks whether Rust code type-checks for another target. It does not test that platform's native process, dialog, WebView or device behavior.
+- **Native application and device acceptance** requires running the built application on the relevant host and, where applicable, using explicitly authorized test devices. This is separate from synthetic verification.
+
+## Standard checks
+
+Frontend:
+
+```sh
+npm run check
+npm run test
+npm run lint
+npm run build
+```
+
+Rust:
+
+```sh
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo check --offline --manifest-path src-tauri/Cargo.toml
+cargo test --offline --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+cargo clippy --offline --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Policy checks:
+
+```sh
+node --experimental-strip-types scripts/verify-adb-initialization-policy.ts
+node --experimental-strip-types scripts/verify-frontend-connectivity-policy.ts
+node --experimental-strip-types scripts/verify-toast-policy.ts
+npm run verify:terminal-initialization
+npm run verify:terminal-interactive
+```
+
+The Rust tests should run serially because some synthetic fixtures temporarily set endpoint-related environment variables. Four opt-in benchmarks are ignored by the ordinary suite. They may be run explicitly when collecting measurements; their results are synthetic and do not measure native ADB or WebView performance.
+
+## Platform-specific verification
+
+A Windows GNU cross-check is available when the target and dependencies are installed:
+
+```sh
+cargo check --offline --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-gnu
+```
+
+This is compile coverage only. Native Windows acceptance, including WebView2 and ConPTY lifecycle behavior, requires Windows. Linux tests do not establish Windows behavior. Likewise, jsdom tests and a frontend build do not establish native WebKitGTK rendering, focus, clipboard, or Tauri IPC scheduling.
+
+The Windows ConPTY native fixture runner is `scripts/run-windows-conpty-tests.ps1 -TimeoutSeconds 180`; it must be run on Windows. The production Windows local shell remains disabled pending native validation and a separate activation decision.
+
+## GitHub Actions CI
+
+`.github/workflows/ci.yml` runs on pull requests targeting `main`, pushes to `main`, and manual dispatch. Independent frontend, Linux Rust and Windows MSVC compilation jobs run with read-only repository permissions. CI installs dependencies from `package-lock.json` and `Cargo.lock`; it does not rely on an offline Cargo cache. Four opt-in Rust benchmarks remain ignored in the normal test suite.
+
+The Linux job runs the full serial Rust suite, stable strict Clippy, Rust 1.92 production and test-target compilation, and the existing Windows GNU cross-check. The Windows job compiles for MSVC and builds test executables without running them. Neither cross-compilation nor Windows test-target compilation is native platform acceptance. CI does not launch the desktop app or perform live ADB/server/device operations.
+
+The recorded QA-R6 baseline was 370 enabled Rust tests with 4 ignored opt-in benchmarks and 75 frontend tests across 21 files. These are the local baseline, not a claim that this workflow has passed on GitHub. On its first GitHub run, review runner prerequisite installation, lockfile resolution, test counts, loopback fixture permissions, cache behavior, and Windows MSVC/test-target compilation. Keep native WebKitGTK/WebView2 and device acceptance separate.
+
+## Safety boundaries
+
+Do not run the app or ADB CLI as part of ordinary automated tests. App initialization may start a local ADB server under its guarded startup conditions. The script `scripts/verify-adb-socket-discovery.sh` includes a read-only probe of the configured ADB endpoint; it is not a synthetic test and requires explicit maintainer approval before use. Live device operations and shared-server lifecycle changes also require explicit approval. See [ADB Security](ADB_SECURITY.md).
+
+Tests must not use connected development devices, real credentials or pairing codes, or download/install managed runtime artifacts. Use temporary directories, injected providers, in-memory protocol exchanges and controlled process fixtures. Avoid recording device serials, endpoints or private terminal data in test output.
+
+## Reporting results
+
+Record the exact command and outcome. Identify environment limitations, including loopback bind restrictions or unavailable platform tooling. Report synthetic verification, cross-compilation and native acceptance as separate evidence. A passing test suite does not imply native acceptance or release readiness.

@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend quality (Node.js 24)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Check Svelte and TypeScript
+        run: npm run check
+
+      - name: Check formatting and lint
+        run: npm run lint
+
+      - name: Run frontend tests
+        run: npm run test
+
+      - name: Build production frontend
+        run: npm run build
+
+      - name: Verify initialization policy
+        run: node --experimental-strip-types scripts/verify-adb-initialization-policy.ts
+
+      - name: Verify connectivity policy
+        run: node --experimental-strip-types scripts/verify-frontend-connectivity-policy.ts
+
+      - name: Verify toast policy
+        run: node --experimental-strip-types scripts/verify-toast-policy.ts
+
+      - name: Verify terminal policy
+        run: node --experimental-strip-types scripts/verify-terminal-policy.ts
+
+      - name: Verify terminal initialization coordination
+        run: npm run verify:terminal-initialization
+
+      - name: Verify interactive terminal production bundle
+        run: npm run verify:terminal-interactive
+
+  linux-rust:
+    name: Linux Rust checks (stable and Rust 1.92)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Tauri and WebKitGTK build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            wget
+
+      - name: Set up Node.js for Tauri frontend assets
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri frontend assets
+        run: npm run build
+
+      - name: Install stable and MSRV Rust toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup toolchain install 1.92.0 --profile minimal
+          rustup target add --toolchain stable x86_64-pc-windows-gnu
+
+      - name: Cache Cargo dependencies and build output
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: linux-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            linux-cargo-
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Compile locked Linux Rust targets
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Run the full serial Rust test suite
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+
+      - name: Run strict Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check Rust 1.92 compatibility
+        run: cargo +1.92.0 check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Compile Rust 1.92 test targets
+        run: cargo +1.92.0 test --locked --manifest-path src-tauri/Cargo.toml --no-run
+
+      - name: Compile Windows GNU target separately
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-gnu
+
+  windows-msvc-compile:
+    name: Windows MSVC compilation (not native acceptance)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js for Tauri frontend assets
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri frontend assets
+        run: npm run build
+
+      - name: Install stable MSVC Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Verify Visual C++ and Windows SDK prerequisites
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) {
+            throw 'Visual Studio Installer and vswhere.exe are required.'
+          }
+          $vsPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw 'The Visual C++ x64 build tools are not installed on this runner.'
+          }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) {
+            throw 'The x64 Visual C++ environment setup script is missing.'
+          }
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          if (-not (Test-Path $sdkRoot)) {
+            throw 'The Windows 10/11 SDK headers are not installed on this runner.'
+          }
+          Write-Output "Visual Studio: $vsPath"
+          Write-Output "Windows SDK headers: $sdkRoot"
+
+      - name: Cache Cargo dependencies and build output
+        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            src-tauri/target
+          key: windows-msvc-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            windows-msvc-cargo-
+
+      - name: Compile locked Windows MSVC target
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Compile Windows MSVC test targets without running them
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --no-run

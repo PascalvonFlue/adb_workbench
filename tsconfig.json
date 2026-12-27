@@ -1,0 +1,23 @@
+{
+	"extends": "$app/tsconfig",
+	"compilerOptions": {
+		"strict": true,
+		"types": ["$app/types", "node"]
+	},
+	"include": [
+		"src",
+		"scripts/verify-frontend-connectivity-policy.ts",
+		"scripts/verify-adb-initialization-policy.ts",
+		"scripts/verify-toast-policy.ts",
+		"scripts/verify-terminal-policy.ts",
+		"scripts/verify-terminal-initialization.ts",
+		"scripts/verify-terminal-interactive.ts",
+		"scripts/benchmark-terminal-output-store.ts",
+		"scripts/benchmark-terminal-output-store-r4b.ts",
+		"scripts/benchmark-device-presentation-r4c.ts",
+		"vite.config.ts",
+		"vitest.config.ts",
+		"prettier.config.js",
+		"eslint.config.js"
+	]
+}

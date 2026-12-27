@@ -1,0 +1,18 @@
+# Package Managers
+package-lock.json
+pnpm-lock.yaml
+yarn.lock
+bun.lock
+bun.lockb
+
+# Miscellaneous
+/static/
+
+# Historical milestone and review records; format active documentation and source.
+/ADB_SOCKET_DISCOVERY_INVESTIGATION.md
+/ADB_SOCKET_DISCOVERY_IMPLEMENTATION.md
+/ADB_SERVER_MANAGEMENT_IMPLEMENTATION.md
+/ADB_DEVICE_CONNECTIVITY_IMPLEMENTATION.md
+/ADB_WIRELESS_PAIRING_IMPLEMENTATION.md
+/ADB_MDNS_DISCOVERY_IMPLEMENTATION.md
+/ADB_WORKBENCH_COMPREHENSIVE_REVIEW.md
