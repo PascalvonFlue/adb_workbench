@@ -102,9 +102,74 @@ The workflow triggers and this branch policy are repository changes. Branch crea
 
 GitHub may show required checks only after they have reported at least once. If so, run CI on each branch or temporarily configure the checks after their first report, then verify the ruleset. Repository rulesets and available enforcement options depend on the GitHub plan and organization policy.
 
-### Qualification extension point
+### Qualification and test-build extension points
 
-Today, the existing CI suite is the automated qualification gate. A future E2E qualification job belongs in `.github/workflows/ci.yml` alongside the frontend and platform jobs, after the current automated checks and before promotion to `test`. Future packaging jobs can be added after qualification and practical acceptance establish the required platform outputs. Neither job exists yet: there is no E2E coverage, packaging pipeline, or release automation, and no E2E check should be configured as required until it is implemented and producing trustworthy results.
+Today, the existing CI suite is the automated qualification gate. A future E2E qualification job belongs in `.github/workflows/ci.yml` alongside the frontend and platform jobs, after the current automated checks and before promotion to `test`. The separate `.github/workflows/test-build.yml` workflow packages the commit pushed to `test` as Linux x86-64 AppImage and DEB files and a Windows x86-64 NSIS installer. It also supports manual dispatch from `test`; dispatches from other branches are skipped. Each platform uploads a separate GitHub Actions artifact with build metadata and SHA-256 checksums, retained for 14 days. After both platform jobs pass, the workflow verifies their provenance and checksums and publishes a persistent experimental GitHub pre-release under a unique `test-build/` tag. It checks that the source commit is still the head of `test`, serializes runs, and publishes with `make_latest=false`. After the replacement is published and verified, it removes only older pre-releases whose tag namespace and workflow ownership metadata match. This packaging stage is not a required pre-promotion check.
+
+The separate `.github/workflows/release.yml` workflow creates an official GitHub **draft** from a maintainer-supplied existing version tag and approved `main` commit. It requires all platform builds and provenance/checksum validation to pass first. It never creates or moves a tag and never publishes a release. The maintainer must inspect, smoke test and publish the draft in GitHub. Windows installers are unsigned. Code signing and automatic updates remain unimplemented; E2E qualification remains a separate future implementation.
+
+### Downloading and checking test builds
+
+After a candidate is promoted into `test`, open the repository’s [Releases page](https://github.com/PascalvonFlue/adb_workbench/releases) and select the newest **Experimental Test Build** pre-release. These releases include Linux x86-64 AppImage/DEB and Windows x86-64 NSIS assets and remain downloadable after the 14-day Actions artifacts expire. The release title and unique `test-build/v<version>-<12-character-commit>-run<id>-attempt<attempt>` tag identify the build. `BUILD-METADATA.txt` records the full source commit, application version and workflow run URL; `SHA256SUMS.txt` covers all installer assets. Confirm the source commit is the intended promotion before installation. The same run’s platform artifacts remain available from **Actions → Test Build** for 14 days.
+
+On Linux, verify files from the extracted artifact with:
+
+```sh
+sha256sum --check SHA256SUMS.txt
+```
+
+On Windows PowerShell, compare each installer’s hash with its line in `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\adb-workbench_0.1.0_x64-setup.exe -Algorithm SHA256
+```
+
+The exact installer filename can vary with Tauri’s bundle naming. Install only on an acceptance host, then perform practical acceptance using the normal [ADB safety guidance](ADB_SECURITY.md). The NSIS and DEB installers use the production application identity and can affect an installation of the same identity. Back up any acceptance-host data before installing or uninstalling. AppImage is a standalone executable file, though it still uses the production app identity when run.
+
+The application identity baseline is `io.github.pascalvonflue.adbworkbench`, version `0.1.0`, and the product/package name remains `adb-workbench`. Existing installations created with the old `adbWorkbench` identifier may use different Tauri config and data directories. On Linux, Workbench’s `app_config_dir()` resolves under `${XDG_CONFIG_HOME:-$HOME/.config}/<identifier>` and `app_data_dir()` under `${XDG_DATA_HOME:-$HOME/.local/share}/<identifier>`. On Windows both resolve under `%APPDATA%\<identifier>`; WebView local data is separately identifier-scoped under `%LOCALAPPDATA%\<identifier>`. New builds use the corrected identifier in those paths, so they do not automatically read old settings or managed-runtime data. Existing directories are left in place; Workbench does not move, delete or migrate them. Treat this as a fresh-install baseline and do not assume the old and new installed identities upgrade or replace one another consistently across package formats.
+
+### Preparing an official release draft
+
+Only release a version after its candidate has been accepted on `test` and promoted to `main`. Keep the version equal in `package.json`, the root entries in `package-lock.json`, `src-tauri/Cargo.toml`, the `adb-workbench` entry in `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`. For the current baseline these all read `0.1.0`. The release workflow rejects a tag whose version differs from any of these values and checks that the configured production identifier and product/package name remain unchanged.
+
+Create and push the tag yourself from the accepted `main` commit. First update local `main` and capture the full commit SHA:
+
+```sh
+git switch main
+git pull --ff-only
+git rev-parse HEAD
+git tag -a v0.1.0 -m "ADB Workbench v0.1.0"
+git push origin v0.1.0
+```
+
+Use the actual release version in place of `v0.1.0`. Do not move or recreate a tag after the workflow starts. Configure a GitHub tag ruleset to restrict deletion and updates for release tags where available. The workflow file must be present on the repository’s default branch for GitHub to offer manual dispatch; choose `main` in the branch selector. It then verifies that the supplied tag resolves to the exact full commit SHA, that the commit is reachable from the dispatched `main` commit, and that every application version source matches the tag.
+
+In **Actions → Official Release → Run workflow**, select `main` and provide the existing tag, the full approved commit SHA and the pre-release choice. The pre-release input defaults to true, including for the initial `0.x.x` distribution. GitHub CLI users can start the same run with:
+
+```sh
+SOURCE_COMMIT="$(git rev-parse HEAD)"
+gh workflow run release.yml --ref main -f tag=v0.1.0 -f source_commit="$SOURCE_COMMIT" -f prerelease=true
+```
+
+The release workflow builds the Linux x86-64 AppImage and DEB and the Windows x86-64 NSIS installer on native runners. It validates the exact package set, source commit, version and per-platform checksums before a release job receives `contents: write`. The release job checks again that the remote tag still points to the approved commit and that no published release or draft already exists for the tag. It creates a draft with generated notes, the three installers, `SHA256SUMS.txt` and `BUILD-METADATA.txt`. No release is published by the workflow.
+
+Open the resulting draft in GitHub and download the exact draft assets for final smoke testing. Verify the downloaded files from the directory containing `SHA256SUMS.txt`:
+
+```sh
+sha256sum --check SHA256SUMS.txt
+```
+
+On Windows, use PowerShell to compare each file against the corresponding manifest entry:
+
+```powershell
+Get-FileHash .\<asset-file-name> -Algorithm SHA256
+```
+
+Check `BUILD-METADATA.txt` against the tag, source commit and workflow run. Smoke test the exact AppImage/DEB or NSIS artifact intended for publication on the relevant native platform. The workflow does not install or launch packages, and a successful build is not native acceptance. The Windows NSIS installer is unsigned, and WebView2 follows the existing Tauri bootstrapper configuration. Preserve the ADB safety boundaries in [ADB Security](ADB_SECURITY.md); use an appropriate test environment and do not perform live device or shared-server operations without explicit maintainer approval.
+
+After reviewing generated release notes, hashes and native smoke-test results, publish the draft manually in GitHub. If pre-release is selected, confirm the draft retains the pre-release flag before publishing. Signing, automatic updates and E2E qualification are not included. Native Linux/Windows practical acceptance items documented in the [roadmap](ROADMAP.md) remain separate from build success.
+
+If validation or a platform build fails, no draft is created. If draft creation or its post-check is interrupted, inspect the Releases page before retrying. A complete draft with the expected five assets and matching checksums can be smoke tested and published manually. A partial or mismatched draft blocks retries; verify it is still unpublished and attached to the intended tag/commit, then remove that incomplete draft manually in GitHub before rerunning. Do not delete or replace a published release, overwrite assets, or move the tag. If a release has already been published, use a new version/tag for a correction.
 
 These jobs reproduce automated checks, not practical acceptance on a desktop host or connected device. See [Testing](TESTING.md) for the evidence boundary and the first-run checks to review.
 

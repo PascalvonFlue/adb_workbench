@@ -1,0 +1,459 @@
+name: Test Build
+
+on:
+  push:
+    branches:
+      - test
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-test-build:
+    name: Linux x86-64 test packages
+    if: github.ref == 'refs/heads/test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out triggering commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Tauri Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            cmake \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            pkg-config \
+            wget
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build AppImage and DEB packages
+        run: npm run tauri -- build --bundles appimage,deb -- --locked
+
+      - name: Stage packages, manifest and SHA-256 checksums
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/adb-workbench-linux-x86_64"
+          mkdir -p "$package_dir"
+          appimages=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          debs=(src-tauri/target/release/bundle/deb/*.deb)
+          if ((${#appimages[@]} == 0)); then
+            echo 'Expected at least one Linux x86-64 AppImage package, but none was produced.' >&2
+            exit 1
+          fi
+          if ((${#debs[@]} == 0)); then
+            echo 'Expected at least one Linux x86-64 DEB package, but none was produced.' >&2
+            exit 1
+          fi
+          cp -- "${appimages[@]}" "${debs[@]}" "$package_dir/"
+          version="$(node -p "JSON.parse(require('node:fs').readFileSync('src-tauri/tauri.conf.json', 'utf8')).version")"
+          {
+            printf 'platform=linux\narchitecture=x86_64\napplication_version=%s\n' "$version"
+            printf 'source_commit=%s\nworkflow_run_id=%s\nworkflow_run_number=%s\nworkflow_run_attempt=%s\n' \
+              "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT"
+            printf 'workflow_run_url=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > "$package_dir/BUILD-METADATA.txt"
+          (
+            cd "$package_dir"
+            sha256sum -- *.AppImage *.deb > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          echo "directory=$package_dir" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux test packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: adb-workbench-linux-x86_64-v${{ steps.package.outputs.version }}-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  windows-test-build:
+    name: Windows x86-64 NSIS test installer
+    if: github.ref == 'refs/heads/test'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out triggering commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable MSVC Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build unsigned NSIS installer
+        run: npm run tauri -- build --bundles nsis --no-sign -- --locked
+
+      - name: Stage installer, manifest and SHA-256 checksum
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageDir = Join-Path $env:RUNNER_TEMP 'adb-workbench-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -eq 0) {
+            throw 'Expected a Windows x86-64 NSIS *-setup.exe installer, but none was produced.'
+          }
+          foreach ($installer in $installers) {
+            Copy-Item -LiteralPath $installer.FullName -Destination $packageDir
+          }
+          $version = node -p "JSON.parse(require('node:fs').readFileSync('src-tauri/tauri.conf.json', 'utf8')).version"
+          @(
+            'platform=windows'
+            'architecture=x86_64'
+            "application_version=$version"
+            "source_commit=$env:GITHUB_SHA"
+            "workflow_run_id=$env:GITHUB_RUN_ID"
+            "workflow_run_number=$env:GITHUB_RUN_NUMBER"
+            "workflow_run_attempt=$env:GITHUB_RUN_ATTEMPT"
+            "workflow_run_url=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          ) | Set-Content -LiteralPath (Join-Path $packageDir 'BUILD-METADATA.txt') -Encoding utf8
+          $checksumLines = foreach ($installer in $installers) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $packageDir $installer.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($installer.Name)"
+          }
+          $checksumPath = Join-Path $packageDir 'SHA256SUMS.txt'
+          $checksumLines | Set-Content -LiteralPath $checksumPath -Encoding ascii
+          foreach ($line in Get-Content -LiteralPath $checksumPath) {
+            $parts = $line -split '  ', 2
+            $actual = (Get-FileHash -LiteralPath (Join-Path $packageDir $parts[1]) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0]) {
+              throw "SHA-256 verification failed for $($parts[1])."
+            }
+          }
+          "directory=$packageDir" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Windows test installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: adb-workbench-windows-x86_64-v${{ steps.package.outputs.version }}-${{ github.sha }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish-test-prerelease:
+    name: Verify and publish experimental test pre-release
+    if: github.ref == 'refs/heads/test'
+    needs:
+      - linux-test-build
+      - windows-test-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TEST_SOURCE_COMMIT: ${{ github.sha }}
+      TEST_RUN_ID: ${{ github.run_id }}
+      TEST_RUN_NUMBER: ${{ github.run_number }}
+      TEST_RUN_ATTEMPT: ${{ github.run_attempt }}
+      TEST_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TEST_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Download this run's platform artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: adb-workbench-*-x86_64-v*-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-build-artifacts
+
+      - name: Verify platform provenance and checksums, then stage release assets
+        id: stage-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/test-build-artifacts"
+          linux_artifact="adb-workbench-linux-x86_64-v*-${TEST_SOURCE_COMMIT}-run${TEST_RUN_ID}-attempt${TEST_RUN_ATTEMPT}"
+          windows_artifact="adb-workbench-windows-x86_64-v*-${TEST_SOURCE_COMMIT}-run${TEST_RUN_ID}-attempt${TEST_RUN_ATTEMPT}"
+          mapfile -t linux_dirs < <(compgen -G "$artifact_dir/$linux_artifact" || true)
+          mapfile -t windows_dirs < <(compgen -G "$artifact_dir/$windows_artifact" || true)
+          if ((${#linux_dirs[@]} != 1 || ${#windows_dirs[@]} != 1)); then
+            echo 'Expected exactly one Linux artifact and one Windows artifact for this workflow run.' >&2
+            exit 1
+          fi
+          linux_dir="${linux_dirs[0]}"
+          windows_dir="${windows_dirs[0]}"
+          mapfile -t appimages < <(find "$linux_dir" -maxdepth 1 -type f -name '*.AppImage' -print)
+          mapfile -t debs < <(find "$linux_dir" -maxdepth 1 -type f -name '*.deb' -print)
+          mapfile -t linux_metadata < <(find "$linux_dir" -maxdepth 1 -type f -name BUILD-METADATA.txt -print)
+          mapfile -t linux_checksums < <(find "$linux_dir" -maxdepth 1 -type f -name SHA256SUMS.txt -print)
+          mapfile -t installers < <(find "$windows_dir" -maxdepth 1 -type f -name '*-setup.exe' -print)
+          mapfile -t windows_metadata < <(find "$windows_dir" -maxdepth 1 -type f -name BUILD-METADATA.txt -print)
+          mapfile -t windows_checksums < <(find "$windows_dir" -maxdepth 1 -type f -name SHA256SUMS.txt -print)
+          if ((${#appimages[@]} != 1 || ${#debs[@]} != 1 || ${#linux_metadata[@]} != 1 || ${#linux_checksums[@]} != 1)); then
+            echo 'Linux artifact does not contain exactly one AppImage, DEB, metadata file and checksum manifest.' >&2
+            exit 1
+          fi
+          if ((${#installers[@]} != 1 || ${#windows_metadata[@]} != 1 || ${#windows_checksums[@]} != 1)); then
+            echo 'Windows artifact does not contain exactly one NSIS installer, metadata file and checksum manifest.' >&2
+            exit 1
+          fi
+          if (($(find "$artifact_dir" -type f | wc -l) != 7)); then
+            echo 'Platform artifacts contain unexpected or missing files.' >&2
+            exit 1
+          fi
+          read_field() {
+            local file="$1" key="$2"
+            awk -F= -v key="$key" '$1 == key { sub(/\r$/, "", $2); print $2; count++ } END { if (count != 1) exit 1 }' "$file"
+          }
+          version="$(read_field "${linux_metadata[0]}" application_version)"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid application version in platform metadata: $version" >&2
+            exit 1
+          fi
+          for metadata in "${linux_metadata[0]}" "${windows_metadata[0]}"; do
+            [[ "$(read_field "$metadata" application_version)" == "$version" ]]
+            [[ "$(read_field "$metadata" source_commit)" == "$TEST_SOURCE_COMMIT" ]]
+            [[ "$(read_field "$metadata" workflow_run_id)" == "$TEST_RUN_ID" ]]
+            [[ "$(read_field "$metadata" workflow_run_number)" == "$TEST_RUN_NUMBER" ]]
+            [[ "$(read_field "$metadata" workflow_run_attempt)" == "$TEST_RUN_ATTEMPT" ]]
+          done
+          (
+            cd "$linux_dir"
+            sha256sum --check SHA256SUMS.txt
+          )
+          sed -i 's/\r$//' "${windows_checksums[0]}"
+          (
+            cd "$windows_dir"
+            sha256sum --check SHA256SUMS.txt
+          )
+          asset_dir="$RUNNER_TEMP/test-release-assets"
+          mkdir -p "$asset_dir"
+          cp -- "${appimages[0]}" "${debs[0]}" "${installers[0]}" "$asset_dir/"
+          test_tag="test-build/v${version}-${TEST_SOURCE_COMMIT:0:12}-run${TEST_RUN_ID}-attempt${TEST_RUN_ATTEMPT}"
+          {
+            printf 'release_kind=test-build\npublisher=adb-workbench-test-build-workflow\nrepository=%s\nsource_branch=test\n' "$TEST_REPOSITORY"
+            printf 'tag=%s\napplication_version=%s\nsource_commit=%s\n' "$test_tag" "$version" "$TEST_SOURCE_COMMIT"
+            printf 'workflow_name=Test Build\nworkflow_run_id=%s\nworkflow_run_number=%s\nworkflow_run_attempt=%s\nworkflow_run_url=%s\n' \
+              "$TEST_RUN_ID" "$TEST_RUN_NUMBER" "$TEST_RUN_ATTEMPT" "$TEST_RUN_URL"
+            printf 'platforms=linux-x86_64,windows-x86_64\nexperimental=true\n'
+          } > "$asset_dir/BUILD-METADATA.txt"
+          (
+            cd "$asset_dir"
+            sha256sum -- *.AppImage *.deb *-setup.exe > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          {
+            printf '<!-- adb-workbench-test-release:v1 -->\n'
+            printf 'Experimental test build. Not an official release.\n\n'
+            printf 'Source commit: `%s`\nApplication version: `%s`\nWorkflow run: [#%s, attempt %s](%s)\n' \
+              "$TEST_SOURCE_COMMIT" "$version" "$TEST_RUN_NUMBER" "$TEST_RUN_ATTEMPT" "$TEST_RUN_URL"
+            printf 'Branch: `test`\nTag: `%s`\n' "$test_tag"
+          } > "$asset_dir/RELEASE-NOTES.txt"
+          echo "asset_dir=$asset_dir" >> "$GITHUB_OUTPUT"
+          echo "tag=$test_tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create, verify and publish the test pre-release
+        id: publish
+        shell: bash
+        env:
+          TEST_TAG: ${{ steps.stage-assets.outputs.tag }}
+          TEST_VERSION: ${{ steps.stage-assets.outputs.version }}
+          ASSET_DIR: ${{ steps.stage-assets.outputs.asset_dir }}
+        run: |
+          set -euo pipefail
+          api="repos/$TEST_REPOSITORY"
+          current_test_commit="$(gh api "$api/branches/test" --jq '.commit.sha')"
+          if [[ "$current_test_commit" != "$TEST_SOURCE_COMMIT" ]]; then
+            echo "Build commit $TEST_SOURCE_COMMIT is outdated; test now points to $current_test_commit." >&2
+            exit 1
+          fi
+          existing_tags="$(gh api --paginate "$api/tags?per_page=100" --jq '.[].name')"
+          if grep -Fxq "$TEST_TAG" <<< "$existing_tags"; then
+            echo "Refusing to overwrite existing tag $TEST_TAG." >&2
+            exit 1
+          fi
+          existing_releases="$(gh api --paginate "$api/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq "$TEST_TAG" <<< "$existing_releases"; then
+            echo "Refusing to overwrite existing release $TEST_TAG." >&2
+            exit 1
+          fi
+          title="Experimental Test Build $TEST_VERSION (${TEST_SOURCE_COMMIT:0:12})"
+          gh release create "$TEST_TAG" \
+            "$ASSET_DIR"/*.AppImage \
+            "$ASSET_DIR"/*.deb \
+            "$ASSET_DIR"/*-setup.exe \
+            "$ASSET_DIR/SHA256SUMS.txt" \
+            "$ASSET_DIR/BUILD-METADATA.txt" \
+            --target "$TEST_SOURCE_COMMIT" \
+            --title "$title" \
+            --notes-file "$ASSET_DIR/RELEASE-NOTES.txt" \
+            --draft \
+            --prerelease \
+            --latest=false \
+            --repo "$TEST_REPOSITORY"
+          release_id="$(gh release view "$TEST_TAG" --repo "$TEST_REPOSITORY" --json databaseId --jq '.databaseId')"
+          draft_json="$RUNNER_TEMP/test-release-draft.json"
+          gh api "$api/releases/$release_id" > "$draft_json"
+          expected_assets="$(find "$ASSET_DIR" -maxdepth 1 -type f ! -name RELEASE-NOTES.txt -printf '%f\n' | sort)"
+          actual_assets="$(jq -r '.assets[].name' "$draft_json" | sort)"
+          jq -e --arg tag "$TEST_TAG" --arg title "$title" --arg commit "$TEST_SOURCE_COMMIT" '
+            .tag_name == $tag and .name == $title and .draft == true and .prerelease == true and
+            .target_commitish == $commit
+          ' "$draft_json" >/dev/null || {
+            echo 'Created test release draft failed its tag, provenance or exact-asset check.' >&2
+            exit 1
+          }
+          if [[ "$actual_assets" != "$expected_assets" ]] || ! jq -e 'all(.assets[]; .state == "uploaded")' "$draft_json" >/dev/null; then
+            echo 'Created test release draft has an unexpected or incomplete asset set.' >&2
+            exit 1
+          fi
+          current_test_commit="$(gh api "$api/branches/test" --jq '.commit.sha')"
+          if [[ "$current_test_commit" != "$TEST_SOURCE_COMMIT" ]]; then
+            gh release delete "$TEST_TAG" --repo "$TEST_REPOSITORY" --cleanup-tag --yes
+            echo "Build became outdated before publication; removed only its verified draft. test now points to $current_test_commit." >&2
+            exit 1
+          fi
+          published_json="$RUNNER_TEMP/test-release-published.json"
+          gh api --method PATCH "$api/releases/$release_id" \
+            -F draft=false \
+            -F prerelease=true \
+            -F make_latest=false > "$published_json"
+          published_assets="$(jq -r '.assets[].name' "$published_json" | sort)"
+          jq -e --arg tag "$TEST_TAG" --arg title "$title" '
+            .tag_name == $tag and .name == $title and .draft == false and .prerelease == true and
+            all(.assets[]; .state == "uploaded")
+          ' "$published_json" >/dev/null
+          if [[ "$published_assets" != "$expected_assets" ]]; then
+            echo 'Published test release failed its exact-asset post-check.' >&2
+            exit 1
+          fi
+          published_commit="$(gh api "$api/commits/$TEST_TAG" --jq '.sha')"
+          if [[ "$published_commit" != "$TEST_SOURCE_COMMIT" ]]; then
+            echo "Published test tag resolves to $published_commit, not $TEST_SOURCE_COMMIT." >&2
+            exit 1
+          fi
+          echo "Published and verified experimental pre-release $TEST_TAG."
+
+      - name: Remove only superseded workflow-owned test pre-releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$TEST_REPOSITORY"
+          old_releases="$(gh api --paginate "$api/releases?per_page=100" --jq '
+            .[] | select(.draft == false and .prerelease == true) | [.id, .tag_name] | @tsv
+          ')"
+          while IFS=$'\t' read -r release_id old_tag; do
+            [[ -n "$release_id" && "$old_tag" != "${{ steps.stage-assets.outputs.tag }}" ]] || continue
+            [[ "$old_tag" =~ ^test-build/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9a-f]{12}-run[0-9]+-attempt[0-9]+$ ]] || continue
+            old_json="$RUNNER_TEMP/test-release-$release_id.json"
+            gh api "$api/releases/$release_id" > "$old_json"
+            if ! jq -e --arg tag "$old_tag" '
+              .tag_name == $tag and .draft == false and .prerelease == true and
+              (.name | startswith("Experimental Test Build ")) and
+              (.body | contains("<!-- adb-workbench-test-release:v1 -->")) and
+              ([.assets[].name] | index("BUILD-METADATA.txt") != null)
+            ' "$old_json" >/dev/null; then
+              echo "Leaving release $old_tag because its workflow ownership markers do not match."
+              continue
+            fi
+            metadata_dir="$RUNNER_TEMP/old-test-release-$release_id"
+            mkdir -p "$metadata_dir"
+            if ! gh release download "$old_tag" --repo "$TEST_REPOSITORY" --pattern BUILD-METADATA.txt --dir "$metadata_dir"; then
+              echo "Leaving release $old_tag because its metadata asset could not be verified."
+              continue
+            fi
+            metadata="$metadata_dir/BUILD-METADATA.txt"
+            read_field() {
+              local file="$1" key="$2"
+              awk -F= -v key="$key" '$1 == key { sub(/\r$/, "", $2); print $2; count++ } END { if (count != 1) exit 1 }' "$file"
+            }
+            if ! old_kind="$(read_field "$metadata" release_kind)" || \
+               ! old_publisher="$(read_field "$metadata" publisher)" || \
+               ! old_repository="$(read_field "$metadata" repository)" || \
+               ! old_branch="$(read_field "$metadata" source_branch)" || \
+               ! old_metadata_tag="$(read_field "$metadata" tag)"; then
+              echo "Leaving release $old_tag because its ownership metadata is incomplete."
+              continue
+            fi
+            if [[ "$old_kind" != test-build || "$old_publisher" != adb-workbench-test-build-workflow || \
+                  "$old_repository" != "$TEST_REPOSITORY" || "$old_branch" != test || "$old_metadata_tag" != "$old_tag" ]]; then
+              echo "Leaving release $old_tag because its metadata does not prove this workflow owns it."
+              continue
+            fi
+            old_source_commit="$(read_field "$metadata" source_commit)"
+            if [[ ! "$old_source_commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Leaving release $old_tag because its source commit metadata is invalid."
+              continue
+            fi
+            if ! old_version="$(read_field "$metadata" application_version)" || \
+               ! old_workflow="$(read_field "$metadata" workflow_name)" || \
+               ! old_run_id="$(read_field "$metadata" workflow_run_id)" || \
+               ! old_run_attempt="$(read_field "$metadata" workflow_run_attempt)" || \
+               ! old_experimental="$(read_field "$metadata" experimental)"; then
+              echo "Leaving release $old_tag because its build identity metadata is incomplete."
+              continue
+            fi
+            if [[ ! "$old_run_id" =~ ^[0-9]+$ || ! "$old_run_attempt" =~ ^[0-9]+$ || \
+                  "$old_workflow" != 'Test Build' || "$old_experimental" != true || \
+                  "$old_tag" != "test-build/v${old_version}-${old_source_commit:0:12}-run${old_run_id}-attempt${old_run_attempt}" ]]; then
+              echo "Leaving release $old_tag because its workflow identity does not match its tag."
+              continue
+            fi
+            old_title="Experimental Test Build $old_version (${old_source_commit:0:12})"
+            if [[ "$(jq -r '.name' "$old_json")" != "$old_title" ]]; then
+              echo "Leaving release $old_tag because its title does not match its metadata."
+              continue
+            fi
+            old_tag_commit="$(gh api "$api/commits/$old_tag" --jq '.sha')"
+            if [[ "$old_tag_commit" != "$old_source_commit" ]]; then
+              echo "Leaving release $old_tag because its tag does not resolve to its recorded source commit."
+              continue
+            fi
+            gh release delete "$old_tag" --repo "$TEST_REPOSITORY" --cleanup-tag --yes
+          done <<< "$old_releases"

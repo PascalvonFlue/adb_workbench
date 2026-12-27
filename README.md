@@ -1,5 +1,9 @@
 # ADB Workbench
 
+<p align="center">
+	<img src="src/lib/assets/ADBWorkbenchLogo-transparent.svg" alt="ADB Workbench logo" width="112" height="112">
+</p>
+
 **In active development · Linux · Windows (native validation ongoing)**
 
 I love a good terminal, but I don't particularly love repeatedly typing IP addresses, juggling device connections and recreating port mappings when all I really want to do is work on an Android project.
@@ -167,6 +171,10 @@ cargo clippy --locked --offline --manifest-path src-tauri/Cargo.toml --all-targe
 ```
 
 The offline Rust commands assume the locked dependencies are already available locally. Read the [Testing guide](docs/TESTING.md) for initial dependency preparation, additional checks, synthetic fixtures and platform-specific verification. Some backend fixtures need permission to bind local loopback sockets. Live ADB probes and device operations are separate from ordinary automated tests.
+
+### Download an experimental test build
+
+After a candidate reaches the `test` branch and both platform builds pass, download the Linux or Windows installer from the newest **Experimental Test Build** pre-release on the [GitHub Releases page](https://github.com/PascalvonFlue/adb_workbench/releases). Each release identifies its source commit, application version and workflow run, and includes `SHA256SUMS.txt` for verification. Test pre-releases are persistent until a later verified test build replaces them; they are labeled experimental and are not official releases. The matching Actions artifacts remain available for 14 days. See the [Testing guide](docs/TESTING.md) for checksum and installation guidance.
 
 ## How far along is it?
 
