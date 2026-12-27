@@ -62,7 +62,27 @@ The Linux job runs the full serial Rust suite, stable strict Clippy, Rust 1.92 p
 
 The recorded QA-R6 baseline was 370 enabled Rust tests with 4 ignored opt-in benchmarks and 75 frontend tests across 21 files. These are the local baseline, not a claim that this workflow has passed on GitHub. On its first GitHub run, review runner prerequisite installation, lockfile resolution, test counts, loopback fixture permissions, cache behavior, and Windows MSVC/test-target compilation. Keep native WebKitGTK/WebView2 and device acceptance separate.
 
-For branch responsibilities and promotion rules, see [Development](DEVELOPMENT.md): `dev` is the development branch, `test` holds explicitly promoted candidates for practical acceptance, and `main` holds accepted candidates and is the sole source of official release versions. The current CI suite is the automated qualification gate. E2E qualification is a documented future extension point; no E2E framework, E2E job, packaging job or release automation is currently implemented. These planned jobs are not successful checks and must not be added as required checks before implementation.
+For branch responsibilities and promotion rules, see [Development](DEVELOPMENT.md): `dev` is the development branch, `test` holds explicitly promoted candidates for practical acceptance, and `main` holds accepted candidates and is the sole source of official release versions. The current CI suite is the automated qualification gate. E2E qualification remains a future extension point; no E2E framework or E2E job is implemented. The separate test-build workflow packages commits after they reach `test`; it is not a required pre-promotion check. Official release packaging, code signing and automatic updates remain unimplemented.
+
+## Installable test builds
+
+`.github/workflows/test-build.yml` runs after a push to `test` and can be manually dispatched from `test`. It checks out the triggering commit and uses independent native Ubuntu 24.04 and Windows 2025 runners to build Linux x86-64 AppImage/DEB packages and a Windows x86-64 NSIS EXE installer. Each platform uploads a separate 14-day GitHub Actions artifact containing the package, `BUILD-METADATA.txt` and `SHA256SUMS.txt`. The workflow has read-only repository permissions and does not publish a release.
+
+To test a candidate, promote it from `dev` to `test` through the documented regular-merge promotion pull request. After the **Test Build** workflow completes, open that run in the GitHub Actions tab and download the artifact for the target platform. Check `BUILD-METADATA.txt` against the candidate commit and workflow run before installation.
+
+Verify Linux packages from the extracted artifact with:
+
+```sh
+sha256sum --check SHA256SUMS.txt
+```
+
+On Windows, use PowerShell to calculate each downloaded installer’s SHA-256 and compare it with the matching entry in `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\<installer-file-name> -Algorithm SHA256
+```
+
+The test builds use the production identity `io.github.pascalvonflue.adbworkbench` and version `0.1.0`; no separate test identity is configured. NSIS and DEB installation may upgrade or replace an installation with the same identity/package name. Run practical installation and acceptance on a suitable host, and back up acceptance data before installation or removal. The old `adbWorkbench` identifier’s Tauri app-config and app-data directories are not migrated, removed or modified; the corrected identity resolves new directories and acts as a fresh-install baseline. See [Development](DEVELOPMENT.md) for the full identity and artifact instructions.
 
 ## Safety boundaries
 

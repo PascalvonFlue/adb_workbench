@@ -2,7 +2,7 @@
 	"$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
 	"productName": "adb-workbench",
 	"version": "0.1.0",
-	"identifier": "adbWorkbench",
+	"identifier": "io.github.pascalvonflue.adbworkbench",
 	"build": {
 		"frontendDist": "../build",
 		"devUrl": "http://localhost:5174",
