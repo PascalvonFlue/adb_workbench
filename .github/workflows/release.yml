@@ -1,0 +1,428 @@
+name: Official Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag, for example v0.1.0
+        required: true
+        type: string
+      source_commit:
+        description: Full 40-character approved commit SHA from main
+        required: true
+        type: string
+      prerelease:
+        description: Mark the draft release as a pre-release
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-release-${{ inputs.tag || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate-release:
+    name: Validate release tag and metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      source_commit: ${{ steps.validate.outputs.source_commit }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+    steps:
+      - name: Check out main dispatch commit and tags
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Verify main branch, existing tag, source commit and metadata
+        id: validate
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_COMMIT_INPUT: ${{ inputs.source_commit }}
+          MAKE_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo "Release workflow must be dispatched from main; received $GITHUB_REF." >&2
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Unsupported release tag '$RELEASE_TAG'; expected vMAJOR.MINOR.PATCH such as v0.1.0." >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_COMMIT_INPUT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'source_commit must be a full lowercase 40-character commit SHA.' >&2
+            exit 1
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$tag_commit" != "$SOURCE_COMMIT_INPUT" ]]; then
+            echo "Tag $RELEASE_TAG resolves to $tag_commit, not the approved source commit $SOURCE_COMMIT_INPUT." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SOURCE_COMMIT_INPUT" "$GITHUB_SHA"; then
+            echo "Approved source commit $SOURCE_COMMIT_INPUT is not reachable from the main commit that dispatched this workflow ($GITHUB_SHA)." >&2
+            exit 1
+          fi
+          node <<'NODE'
+          import fs from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          const fail = (message) => { console.error(message); process.exit(1); };
+          const tag = process.env.RELEASE_TAG;
+          const version = tag.slice(1);
+          const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const packageLock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const tauri = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const cargoLock = fs.readFileSync('src-tauri/Cargo.lock', 'utf8');
+          const cargoResult = spawnSync('cargo', ['metadata', '--locked', '--no-deps', '--format-version', '1', '--manifest-path', 'src-tauri/Cargo.toml'], { encoding: 'utf8' });
+          if (cargoResult.status !== 0) fail(`cargo metadata failed: ${cargoResult.stderr}`);
+          const cargo = JSON.parse(cargoResult.stdout).packages.find((entry) => entry.name === 'adb-workbench');
+          if (!cargo) fail('Cargo metadata does not contain the adb-workbench package.');
+          const cargoLockVersion = cargoLock.match(/\[\[package\]\]\nname = "adb-workbench"\nversion = "([^"]+)"/)?.[1];
+          if (!cargoLockVersion) fail('Cargo.lock does not contain the adb-workbench package entry.');
+          const versions = {
+            packageJson: packageJson.version,
+            packageLock: packageLock.version,
+            packageLockRoot: packageLock.packages?.['']?.version,
+            cargo: cargo.version,
+            cargoLock: cargoLockVersion,
+            tauri: tauri.version
+          };
+          for (const [source, actual] of Object.entries(versions)) {
+            if (actual !== version) fail(`${source} version ${actual} does not match release tag ${tag} (version ${version}).`);
+          }
+          if (packageJson.name !== 'adb-workbench' || packageLock.packages?.['']?.name !== 'adb-workbench' || cargo.name !== 'adb-workbench' || tauri.productName !== 'adb-workbench') {
+            fail('Package and product names must remain adb-workbench.');
+          }
+          if (tauri.identifier !== 'io.github.pascalvonflue.adbworkbench') {
+            fail(`Unexpected Tauri application identifier: ${tauri.identifier}`);
+          }
+          const output = [
+            `tag=${tag}`,
+            `version=${version}`,
+            `source_commit=${process.env.SOURCE_COMMIT_INPUT}`,
+            `prerelease=${process.env.MAKE_PRERELEASE}`
+          ].join('\n') + '\n';
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, output);
+          console.log(`Validated ${tag} at ${process.env.SOURCE_COMMIT_INPUT}; all package metadata agrees.`);
+          NODE
+
+  build-linux:
+    name: Linux x86-64 release packages
+    needs: validate-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate-release.outputs.source_commit }}
+    steps:
+      - name: Check out approved source commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate-release.outputs.source_commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Tauri Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            cmake \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            pkg-config \
+            wget
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build AppImage and DEB packages
+        run: npm run tauri -- build --bundles appimage,deb -- --locked
+
+      - name: Verify package set and create provenance/checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          appimages=(src-tauri/target/release/bundle/appimage/adb-workbench_"$RELEASE_VERSION"_amd64.AppImage)
+          debs=(src-tauri/target/release/bundle/deb/adb-workbench_"$RELEASE_VERSION"_amd64.deb)
+          if ((${#appimages[@]} != 1)); then
+            echo "Expected exactly one AppImage for $RELEASE_VERSION; found ${#appimages[@]}." >&2
+            exit 1
+          fi
+          if ((${#debs[@]} != 1)); then
+            echo "Expected exactly one DEB package for $RELEASE_VERSION; found ${#debs[@]}." >&2
+            exit 1
+          fi
+          package_dir="$RUNNER_TEMP/release-linux"
+          mkdir -p "$package_dir"
+          cp -- "${appimages[0]}" "${debs[0]}" "$package_dir/"
+          {
+            printf 'tag=%s\napplication_version=%s\nplatform=linux\narchitecture=x86_64\n' "$RELEASE_TAG" "$RELEASE_VERSION"
+            printf 'source_commit=%s\nworkflow_run_id=%s\nworkflow_run_number=%s\nworkflow_run_attempt=%s\n' \
+              "$SOURCE_COMMIT" "$GITHUB_RUN_ID" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT"
+          } > "$package_dir/BUILD-METADATA-linux.txt"
+          (
+            cd "$package_dir"
+            sha256sum -- *.AppImage *.deb > SHA256SUMS-linux.txt
+            sha256sum --check SHA256SUMS-linux.txt
+          )
+
+      - name: Upload Linux release build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: adb-workbench-release-linux-${{ needs.validate-release.outputs.tag }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-linux/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  build-windows:
+    name: Windows x86-64 NSIS release installer
+    needs: validate-release
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate-release.outputs.source_commit }}
+    steps:
+      - name: Check out approved source commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.validate-release.outputs.source_commit }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable MSVC Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build unsigned NSIS installer
+        run: npm run tauri -- build --bundles nsis --no-sign -- --locked
+
+      - name: Verify installer set and create provenance/checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter "adb-workbench_$($env:RELEASE_VERSION)_x64-setup.exe" -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer for $($env:RELEASE_VERSION); found $($installers.Count)."
+          }
+          $packageDir = Join-Path $env:RUNNER_TEMP 'release-windows'
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $packageDir
+          $metadataLines = @(
+            "tag=$env:RELEASE_TAG"
+            "application_version=$env:RELEASE_VERSION"
+            'platform=windows'
+            'architecture=x86_64'
+            "source_commit=$env:SOURCE_COMMIT"
+            "workflow_run_id=$env:GITHUB_RUN_ID"
+            "workflow_run_number=$env:GITHUB_RUN_NUMBER"
+            "workflow_run_attempt=$env:GITHUB_RUN_ATTEMPT"
+          )
+          $metadataText = ($metadataLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $packageDir 'BUILD-METADATA-windows.txt'), $metadataText, [System.Text.UTF8Encoding]::new($false))
+          $installerPath = Join-Path $packageDir $installers[0].Name
+          $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumPath = Join-Path $packageDir 'SHA256SUMS-windows.txt'
+          $checksumLine = "$hash  $($installers[0].Name)"
+          [System.IO.File]::WriteAllText($checksumPath, "$checksumLine`n", [System.Text.Encoding]::ASCII)
+          if ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -ne $checksumLine) {
+            throw 'Could not read back the generated NSIS checksum manifest.'
+          }
+          $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $hash) {
+            throw 'SHA-256 verification failed for the NSIS installer.'
+          }
+
+      - name: Upload Windows release build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: adb-workbench-release-windows-${{ needs.validate-release.outputs.tag }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-windows/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  create-draft-release:
+    name: Validate artifacts and create draft release
+    needs:
+      - validate-release
+      - build-linux
+      - build-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.validate-release.outputs.source_commit }}
+      MAKE_PRERELEASE: ${{ needs.validate-release.outputs.prerelease }}
+    steps:
+      - name: Download this run's platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: adb-workbench-release-*-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-build-artifacts
+          merge-multiple: true
+
+      - name: Validate provenance, exact package set and SHA-256 manifests
+        id: validate-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/release-build-artifacts"
+          asset_dir="$RUNNER_TEMP/official-release-assets"
+          mkdir -p "$asset_dir"
+          mapfile -t downloaded_files < <(find "$artifact_dir" -maxdepth 1 -type f -print)
+          if ((${#downloaded_files[@]} != 7)); then
+            echo "Expected exactly seven platform artifact files (three packages and four provenance/checksum files); found ${#downloaded_files[@]}." >&2
+            exit 1
+          fi
+          mapfile -t appimages < <(find "$artifact_dir" -maxdepth 1 -type f -name "adb-workbench_${RELEASE_VERSION}_amd64.AppImage" -print)
+          mapfile -t debs < <(find "$artifact_dir" -maxdepth 1 -type f -name "adb-workbench_${RELEASE_VERSION}_amd64.deb" -print)
+          mapfile -t installers < <(find "$artifact_dir" -maxdepth 1 -type f -name "adb-workbench_${RELEASE_VERSION}_x64-setup.exe" -print)
+          if ((${#appimages[@]} != 1 || ${#debs[@]} != 1 || ${#installers[@]} != 1)); then
+            echo "Release requires exactly one AppImage, one DEB and one NSIS installer for $RELEASE_VERSION." >&2
+            exit 1
+          fi
+          for platform in linux windows; do
+            metadata="$artifact_dir/BUILD-METADATA-$platform.txt"
+            checksums="$artifact_dir/SHA256SUMS-$platform.txt"
+            if [[ ! -f "$metadata" || ! -f "$checksums" ]]; then
+              echo "Missing $platform build metadata or checksum manifest." >&2
+              exit 1
+            fi
+            grep -Fxq "tag=$RELEASE_TAG" "$metadata"
+            grep -Fxq "application_version=$RELEASE_VERSION" "$metadata"
+            grep -Fxq "source_commit=$SOURCE_COMMIT" "$metadata"
+            grep -Fxq "workflow_run_id=$GITHUB_RUN_ID" "$metadata"
+            grep -Fxq "workflow_run_number=$GITHUB_RUN_NUMBER" "$metadata"
+            grep -Fxq "workflow_run_attempt=$GITHUB_RUN_ATTEMPT" "$metadata"
+            expected_lines=2
+            if [[ "$platform" == windows ]]; then expected_lines=1; fi
+            if [[ "$(wc -l < "$checksums")" -ne "$expected_lines" ]]; then
+              echo "Unexpected package count in $checksums." >&2
+              exit 1
+            fi
+            (cd "$artifact_dir" && sha256sum --check "SHA256SUMS-$platform.txt")
+          done
+          grep -Fxq 'platform=linux' "$artifact_dir/BUILD-METADATA-linux.txt"
+          grep -Fxq 'architecture=x86_64' "$artifact_dir/BUILD-METADATA-linux.txt"
+          grep -Fxq 'platform=windows' "$artifact_dir/BUILD-METADATA-windows.txt"
+          grep -Fxq 'architecture=x86_64' "$artifact_dir/BUILD-METADATA-windows.txt"
+          package_files=("${appimages[0]}" "${debs[0]}" "${installers[0]}")
+          cp -- "${package_files[@]}" "$asset_dir/"
+          (
+            cd "$asset_dir"
+            sha256sum -- *.AppImage *.deb *-setup.exe > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          {
+            printf 'release_tag=%s\napplication_version=%s\nsource_commit=%s\n' "$RELEASE_TAG" "$RELEASE_VERSION" "$SOURCE_COMMIT"
+            printf 'workflow_run_id=%s\nworkflow_run_number=%s\nworkflow_run_attempt=%s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT"
+            printf 'workflow_run_url=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'linux_packages=%s,%s\nwindows_package=%s\n' \
+              "$(basename "${appimages[0]}")" "$(basename "${debs[0]}")" "$(basename "${installers[0]}")"
+          } > "$asset_dir/BUILD-METADATA.txt"
+          printf '%s\n' "$asset_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Recheck remote tag and reject any existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          remote_commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
+          if [[ "$remote_commit" != "$SOURCE_COMMIT" ]]; then
+            echo "Remote tag $RELEASE_TAG now resolves to $remote_commit, not $SOURCE_COMMIT; refusing to create a release." >&2
+            exit 1
+          fi
+          existing_tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq "$RELEASE_TAG" <<< "$existing_tags"; then
+            echo "A published release or draft already exists for $RELEASE_TAG; refusing to replace it." >&2
+            exit 1
+          fi
+
+      - name: Create draft release with generated notes
+        shell: bash
+        env:
+          ASSET_DIR: ${{ steps.validate-assets.outputs.asset_dir }}
+        run: |
+          set -euo pipefail
+          mapfile -t package_assets < <(find "$ASSET_DIR" -maxdepth 1 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*-setup.exe' \) -print | sort)
+          if ((${#package_assets[@]} != 3)); then
+            echo 'Refusing to create a draft without exactly three validated installer assets.' >&2
+            exit 1
+          fi
+          assets=("${package_assets[@]}")
+          assets+=("$ASSET_DIR/SHA256SUMS.txt" "$ASSET_DIR/BUILD-METADATA.txt")
+          args=(--verify-tag --draft --generate-notes --title "ADB Workbench $RELEASE_TAG")
+          if [[ "$MAKE_PRERELEASE" == 'true' ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" "${args[@]}" "${assets[@]}"
+          release_state="$(gh release view --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" --json tagName,isDraft,assets --jq '[.tagName, (.isDraft | tostring), (.assets | map(.name) | sort | join(","))] | @tsv')"
+          expected_assets="$(printf '%s\n' "${assets[@]##*/}" | sort | paste -sd, -)"
+          actual_tag="$(cut -f1 <<< "$release_state")"
+          is_draft="$(cut -f2 <<< "$release_state")"
+          actual_assets="$(cut -f3 <<< "$release_state")"
+          actual_prerelease="$(gh release view --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" --json isPrerelease --jq '.isPrerelease')"
+          expected_prerelease=false
+          if [[ "$MAKE_PRERELEASE" == 'true' ]]; then expected_prerelease=true; fi
+          if [[ "$actual_tag" != "$RELEASE_TAG" || "$is_draft" != 'true' || "$actual_prerelease" != "$expected_prerelease" || "$actual_assets" != "$expected_assets" ]]; then
+            echo 'Draft release post-check failed; inspect the draft and its assets before any retry.' >&2
+            exit 1
+          fi
+          echo "Created draft release $RELEASE_TAG. It remains unpublished for maintainer review and smoke testing."
