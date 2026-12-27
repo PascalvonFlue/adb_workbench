@@ -1,7 +1,5 @@
 # ADB Workbench
 
-> Less connection juggling. More time for Android development.
-
 **In active development · Linux · Windows (native validation ongoing)**
 
 I love a good terminal, but I don't particularly love repeatedly typing IP addresses, juggling device connections and recreating port mappings when all I really want to do is work on an Android project.
