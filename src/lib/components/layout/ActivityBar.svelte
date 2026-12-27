@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { workbenchState } from '#lib/state/workbench.state.svelte.ts';
 	import type { WorkbenchView } from '#lib/types/workbench.types.ts';
+	import appLogo from '#lib/assets/ADBWorkbenchLogo-transparent.svg';
 	import { Smartphone, Terminal, History, Settings } from 'lucide-svelte';
 
 	const items = [
@@ -27,6 +28,7 @@
 </script>
 
 <nav class="flex h-full flex-col items-center gap-2 p-2" aria-label="Workbench navigation">
+	<img src={appLogo} alt="ADB Workbench" width="32" height="32" class="mt-1 mb-1" />
 	{#each items as item (item.id)}
 		<button
 			type="button"
