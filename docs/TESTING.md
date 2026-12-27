@@ -56,11 +56,13 @@ The Windows ConPTY native fixture runner is `scripts/run-windows-conpty-tests.ps
 
 ## GitHub Actions CI
 
-`.github/workflows/ci.yml` runs on pull requests targeting `main`, pushes to `main`, and manual dispatch. Independent frontend, Linux Rust and Windows MSVC compilation jobs run with read-only repository permissions. CI installs dependencies from `package-lock.json` and `Cargo.lock`; it does not rely on an offline Cargo cache. Four opt-in Rust benchmarks remain ignored in the normal test suite.
+`.github/workflows/ci.yml` runs on pull requests targeting `dev`, `test` or `main`, pushes to these branches, and manual dispatch. Independent frontend, Linux Rust and Windows MSVC compilation jobs run with read-only repository permissions. CI installs dependencies from `package-lock.json` and `Cargo.lock`; it does not rely on an offline Cargo cache. Four opt-in Rust benchmarks remain ignored in the normal test suite.
 
 The Linux job runs the full serial Rust suite, stable strict Clippy, Rust 1.92 production and test-target compilation, and the existing Windows GNU cross-check. The Windows job compiles for MSVC and builds test executables without running them. Neither cross-compilation nor Windows test-target compilation is native platform acceptance. CI does not launch the desktop app or perform live ADB/server/device operations.
 
 The recorded QA-R6 baseline was 370 enabled Rust tests with 4 ignored opt-in benchmarks and 75 frontend tests across 21 files. These are the local baseline, not a claim that this workflow has passed on GitHub. On its first GitHub run, review runner prerequisite installation, lockfile resolution, test counts, loopback fixture permissions, cache behavior, and Windows MSVC/test-target compilation. Keep native WebKitGTK/WebView2 and device acceptance separate.
+
+For branch responsibilities and promotion rules, see [Development](DEVELOPMENT.md): `dev` is the development branch, `test` holds explicitly promoted candidates for practical acceptance, and `main` holds accepted candidates and is the sole source of official release versions. The current CI suite is the automated qualification gate. E2E qualification is a documented future extension point; no E2E framework, E2E job, packaging job or release automation is currently implemented. These planned jobs are not successful checks and must not be added as required checks before implementation.
 
 ## Safety boundaries
 

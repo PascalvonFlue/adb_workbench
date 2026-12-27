@@ -80,7 +80,31 @@ The Rust test suite uses synthetic protocol, process and state fixtures. Serial 
 
 ## Continuous integration
 
-The GitHub Actions workflow in `.github/workflows/ci.yml` runs frontend quality checks, synthetic policy verifiers, Linux Rust tests and Windows MSVC compilation for pull requests to `main`, pushes to `main`, and manual dispatch. It installs locked dependencies and does not launch ADB Workbench, ADB, or a user shell. The Windows job compiles application and test targets only; it does not establish native Windows/WebView2 acceptance or enable the Windows local shell.
+The supported branch flow is `dev` → qualification → `test` → practical acceptance → `main` → release:
+
+- `dev` is the primary development branch. Feature branches start from `dev`, and feature, bug fix and refactoring pull requests target `dev`.
+- `test` contains explicitly promoted release candidates. Promote from `dev` through a pull request, then keep `test` stable while practical acceptance takes place. It does not automatically follow every `dev` merge.
+- `main` contains accepted release candidates. Ordinary promotions come from `test`; `main` is the only source for official release versions.
+
+Create `dev` and `test` from the current verified `main` baseline. Feature pull requests may be squash merged. Use regular merge commits for promotions between `dev`, `test` and `main` so branch ancestry remains intact. Promote by opening a pull request with the source long-lived branch as head and the next branch as base; review the CI results before merging.
+
+The GitHub Actions workflow in `.github/workflows/ci.yml` runs on pull requests targeting `dev`, `test` or `main`, pushes to these branches, and manual dispatch. It installs locked dependencies and does not launch ADB Workbench, ADB, or a user shell. The Windows job compiles application and test targets only; it does not establish native Windows/WebView2 acceptance or enable the Windows local shell.
+
+### GitHub repository setup
+
+The workflow triggers and this branch policy are repository changes. Branch creation, the default branch and branch protection are GitHub repository settings and require maintainer action:
+
+1. From the verified `main` baseline, create `dev`, then create `test` from that same baseline (for example, `git switch main`, `git pull --ff-only`, `git switch -c dev`, push `dev`, then repeat from `main` for `test`). Do this only after confirming the intended `main` commit is the verified baseline.
+2. In **Settings → General → Default branch**, set `dev` as the default development branch.
+3. In **Settings → Rules → Rulesets** (or classic branch protection), protect `dev`, `test` and `main`: require pull requests, require the CI checks `Frontend quality (Node.js 24)`, `Linux Rust checks (stable and Rust 1.92)` and `Windows MSVC compilation (not native acceptance)`, and block force pushes and branch deletion. Apply the required-check policy to pushes and promotions as well as feature work.
+4. Do not require an external reviewer approval when the repository has a sole maintainer. Keep the pull request and required CI checks as the merge gate; configure approvals only when another maintainer is available.
+5. Prevent direct pushes to `test` and `main` through the ruleset. Keep promotion pull requests as the route from `dev` to `test` and from `test` to `main`; use regular merges for those promotions.
+
+GitHub may show required checks only after they have reported at least once. If so, run CI on each branch or temporarily configure the checks after their first report, then verify the ruleset. Repository rulesets and available enforcement options depend on the GitHub plan and organization policy.
+
+### Qualification extension point
+
+Today, the existing CI suite is the automated qualification gate. A future E2E qualification job belongs in `.github/workflows/ci.yml` alongside the frontend and platform jobs, after the current automated checks and before promotion to `test`. Future packaging jobs can be added after qualification and practical acceptance establish the required platform outputs. Neither job exists yet: there is no E2E coverage, packaging pipeline, or release automation, and no E2E check should be configured as required until it is implemented and producing trustworthy results.
 
 These jobs reproduce automated checks, not practical acceptance on a desktop host or connected device. See [Testing](TESTING.md) for the evidence boundary and the first-run checks to review.
 
