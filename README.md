@@ -1,5 +1,9 @@
 # ADB Workbench
 
+<p align="center">
+	<img src="src/lib/assets/ADBWorkbenchLogo-transparent.svg" alt="ADB Workbench logo" width="112" height="112">
+</p>
+
 **In active development · Linux · Windows (native validation ongoing)**
 
 I love a good terminal, but I don't particularly love repeatedly typing IP addresses, juggling device connections and recreating port mappings when all I really want to do is work on an Android project.
