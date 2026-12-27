@@ -102,9 +102,31 @@ The workflow triggers and this branch policy are repository changes. Branch crea
 
 GitHub may show required checks only after they have reported at least once. If so, run CI on each branch or temporarily configure the checks after their first report, then verify the ruleset. Repository rulesets and available enforcement options depend on the GitHub plan and organization policy.
 
-### Qualification extension point
+### Qualification and test-build extension points
 
-Today, the existing CI suite is the automated qualification gate. A future E2E qualification job belongs in `.github/workflows/ci.yml` alongside the frontend and platform jobs, after the current automated checks and before promotion to `test`. Future packaging jobs can be added after qualification and practical acceptance establish the required platform outputs. Neither job exists yet: there is no E2E coverage, packaging pipeline, or release automation, and no E2E check should be configured as required until it is implemented and producing trustworthy results.
+Today, the existing CI suite is the automated qualification gate. A future E2E qualification job belongs in `.github/workflows/ci.yml` alongside the frontend and platform jobs, after the current automated checks and before promotion to `test`. The separate `.github/workflows/test-build.yml` workflow packages the commit pushed to `test` as Linux x86-64 AppImage and DEB files and a Windows x86-64 NSIS installer. It also supports manual dispatch from `test`; dispatches from other branches are skipped. Each platform uploads a separate GitHub Actions artifact with build metadata and SHA-256 checksums, retained for 14 days. This packaging stage is not a required pre-promotion check.
+
+Official release packaging, code signing and automatic updates remain unimplemented. Future official release packaging can build on the test-build packaging stage after release requirements are agreed. E2E qualification, official release packaging, signing and updates are not implemented by these workflows.
+
+### Downloading and checking test builds
+
+After a candidate is promoted into `test`, open the repository’s **Actions → Test Build** run for that push (or manually dispatch the workflow with `test` selected). Confirm the run’s source commit is the intended promotion, then download the platform artifact from the completed run. Each artifact name includes platform, architecture, app version, full source commit and workflow run number. `BUILD-METADATA.txt` repeats the source commit and links to the workflow run. `SHA256SUMS.txt` contains checksums for the installer files.
+
+On Linux, verify files from the extracted artifact with:
+
+```sh
+sha256sum --check SHA256SUMS.txt
+```
+
+On Windows PowerShell, compare each installer’s hash with its line in `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\adb-workbench_0.1.0_x64-setup.exe -Algorithm SHA256
+```
+
+The exact installer filename can vary with Tauri’s bundle naming. Install only on an acceptance host, then perform practical acceptance using the normal [ADB safety guidance](ADB_SECURITY.md). The NSIS and DEB installers use the production application identity and can affect an installation of the same identity. Back up any acceptance-host data before installing or uninstalling. AppImage is a standalone executable file, though it still uses the production app identity when run.
+
+The application identity baseline is `io.github.pascalvonflue.adbworkbench`, version `0.1.0`, and the product/package name remains `adb-workbench`. Existing installations created with the old `adbWorkbench` identifier may use different Tauri config and data directories. On Linux, Workbench’s `app_config_dir()` resolves under `${XDG_CONFIG_HOME:-$HOME/.config}/<identifier>` and `app_data_dir()` under `${XDG_DATA_HOME:-$HOME/.local/share}/<identifier>`. On Windows both resolve under `%APPDATA%\<identifier>`; WebView local data is separately identifier-scoped under `%LOCALAPPDATA%\<identifier>`. New builds use the corrected identifier in those paths, so they do not automatically read old settings or managed-runtime data. Existing directories are left in place; Workbench does not move, delete or migrate them. Treat this as a fresh-install baseline and do not assume the old and new installed identities upgrade or replace one another consistently across package formats.
 
 These jobs reproduce automated checks, not practical acceptance on a desktop host or connected device. See [Testing](TESTING.md) for the evidence boundary and the first-run checks to review.
 

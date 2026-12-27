@@ -1,0 +1,183 @@
+name: Test Build
+
+on:
+  push:
+    branches:
+      - test
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-test-build:
+    name: Linux x86-64 test packages
+    if: github.ref == 'refs/heads/test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out triggering commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Tauri Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential \
+            cmake \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            pkg-config \
+            wget
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build AppImage and DEB packages
+        run: npm run tauri -- build --bundles appimage,deb -- --locked
+
+      - name: Stage packages, manifest and SHA-256 checksums
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/adb-workbench-linux-x86_64"
+          mkdir -p "$package_dir"
+          appimages=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          debs=(src-tauri/target/release/bundle/deb/*.deb)
+          if ((${#appimages[@]} == 0)); then
+            echo 'Expected at least one Linux x86-64 AppImage package, but none was produced.' >&2
+            exit 1
+          fi
+          if ((${#debs[@]} == 0)); then
+            echo 'Expected at least one Linux x86-64 DEB package, but none was produced.' >&2
+            exit 1
+          fi
+          cp -- "${appimages[@]}" "${debs[@]}" "$package_dir/"
+          version="$(node -p "JSON.parse(require('node:fs').readFileSync('src-tauri/tauri.conf.json', 'utf8')).version")"
+          {
+            printf 'platform=linux\narchitecture=x86_64\napplication_version=%s\n' "$version"
+            printf 'source_commit=%s\nworkflow_run_id=%s\nworkflow_run_number=%s\nworkflow_run_attempt=%s\n' \
+              "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT"
+            printf 'workflow_run_url=%s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > "$package_dir/BUILD-METADATA.txt"
+          (
+            cd "$package_dir"
+            sha256sum -- *.AppImage *.deb > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          echo "directory=$package_dir" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux test packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: adb-workbench-linux-x86_64-v${{ steps.package.outputs.version }}-${{ github.sha }}-run${{ github.run_number }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  windows-test-build:
+    name: Windows x86-64 NSIS test installer
+    if: github.ref == 'refs/heads/test'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out triggering commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: Install stable MSVC Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build unsigned NSIS installer
+        run: npm run tauri -- build --bundles nsis --no-sign -- --locked
+
+      - name: Stage installer, manifest and SHA-256 checksum
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageDir = Join-Path $env:RUNNER_TEMP 'adb-workbench-windows-x86_64'
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue)
+          if ($installers.Count -eq 0) {
+            throw 'Expected a Windows x86-64 NSIS *-setup.exe installer, but none was produced.'
+          }
+          foreach ($installer in $installers) {
+            Copy-Item -LiteralPath $installer.FullName -Destination $packageDir
+          }
+          $version = node -p "JSON.parse(require('node:fs').readFileSync('src-tauri/tauri.conf.json', 'utf8')).version"
+          @(
+            'platform=windows'
+            'architecture=x86_64'
+            "application_version=$version"
+            "source_commit=$env:GITHUB_SHA"
+            "workflow_run_id=$env:GITHUB_RUN_ID"
+            "workflow_run_number=$env:GITHUB_RUN_NUMBER"
+            "workflow_run_attempt=$env:GITHUB_RUN_ATTEMPT"
+            "workflow_run_url=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          ) | Set-Content -LiteralPath (Join-Path $packageDir 'BUILD-METADATA.txt') -Encoding utf8
+          $checksumLines = foreach ($installer in $installers) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $packageDir $installer.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($installer.Name)"
+          }
+          $checksumPath = Join-Path $packageDir 'SHA256SUMS.txt'
+          $checksumLines | Set-Content -LiteralPath $checksumPath -Encoding ascii
+          foreach ($line in Get-Content -LiteralPath $checksumPath) {
+            $parts = $line -split '  ', 2
+            $actual = (Get-FileHash -LiteralPath (Join-Path $packageDir $parts[1]) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0]) {
+              throw "SHA-256 verification failed for $($parts[1])."
+            }
+          }
+          "directory=$packageDir" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Windows test installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: adb-workbench-windows-x86_64-v${{ steps.package.outputs.version }}-${{ github.sha }}-run${{ github.run_number }}
+          path: ${{ steps.package.outputs.directory }}/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
