@@ -78,6 +78,35 @@ npm run verify:terminal-interactive
 
 The Rust test suite uses synthetic protocol, process and state fixtures. Serial execution avoids interference between tests that temporarily use environment-backed endpoint configuration. The Windows GNU target can be checked with `cargo check --offline --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-gnu` when that target and dependencies are installed; this is not native Windows validation. See [Testing](TESTING.md) for test scope and limitations.
 
+## Workspace maintenance
+
+Check the sizes and presence of known workspace-generated artifacts with:
+
+```sh
+npm run maintenance:status
+```
+
+After stopping all development servers, builds and tests, explicitly remove the listed artifacts with:
+
+```sh
+npm run maintenance:clean
+```
+
+Cleanup is limited to this exact allowlist:
+
+- `src-tauri/target`
+- `.svelte-kit`
+- `build`
+- `node_modules/.vite`
+- `node_modules/.vitest-cache`
+- `scripts/__pycache__`
+
+The utility preserves `node_modules` and installed dependencies, source files, manifests and lockfiles, test reports and coverage, other ignored build outputs, and all files outside those six directories. It reports configured `CARGO_TARGET_DIR` overrides but does not inspect or clean external or custom Cargo target directories. Review those separately if needed.
+
+Removing `src-tauri/target` discards Rust incremental compilation data and compiled dependencies; the next Rust checks or builds may take substantially longer while they rebuild. Removing `.svelte-kit`, `build` and the Vite/Vitest caches also requires frontend artifacts or caches to be regenerated. Cleanup does not change dependencies or lockfiles.
+
+Native Windows acceptance remains outstanding. The Windows GNU check and CI's Windows MSVC compilation provide compile coverage only; they do not verify native Windows or WebView2 runtime behavior. Cleanup on another platform does not establish Windows verification.
+
 ## Continuous integration
 
 The supported branch flow is `dev` → qualification → `test` → practical acceptance → `main` → release:
