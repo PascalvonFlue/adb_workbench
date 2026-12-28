@@ -23,6 +23,8 @@
 		"verify:toasts": "node --experimental-strip-types scripts/verify-toast-policy.ts",
 		"verify:terminal-initialization": "node --experimental-strip-types scripts/verify-terminal-initialization.ts",
 		"verify:terminal-interactive": "node --experimental-strip-types scripts/verify-terminal-interactive.ts",
+		"maintenance:status": "node --experimental-strip-types scripts/maintenance.ts status",
+		"maintenance:clean": "node --experimental-strip-types scripts/maintenance.ts clean",
 		"format": "prettier --write .",
 		"tauri": "tauri"
 	},
