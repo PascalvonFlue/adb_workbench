@@ -89,6 +89,7 @@ pub fn run() {
             ipc::terminal::adb_terminal_release_consumer,
             ipc::terminal::adb_terminal_local_shell_availability,
             ipc::terminal::adb_terminal_create_local_session,
+            ipc::terminal::adb_terminal_create_android_shell_session,
             ipc::terminal::adb_terminal_write_input,
             ipc::terminal::adb_terminal_resize,
             ipc::terminal::adb_terminal_create_global_session,

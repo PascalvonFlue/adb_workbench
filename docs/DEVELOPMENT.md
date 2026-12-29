@@ -78,6 +78,8 @@ npm run verify:terminal-interactive
 
 The Rust test suite uses synthetic protocol, process and state fixtures. Serial execution avoids interference between tests that temporarily use environment-backed endpoint configuration. The Windows GNU target can be checked with `cargo check --offline --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-gnu` when that target and dependencies are installed; this is not native Windows validation. See [Testing](TESTING.md) for test scope and limitations.
 
+Interactive Android shell tests use synthetic transports and do not require or access a connected device. Do not launch the application or run live ADB operations as part of these checks. Android shell-v2 support and native WebKitGTK/WebView2 behavior require practical acceptance outside the synthetic test suite. The maintainer reported successful Linux Android shell interaction, resizing, Ctrl+C and exit-status presentation; Windows local system shells remain disabled pending their separate native gate and activation.
+
 ## Workspace maintenance
 
 Check the sizes and presence of known workspace-generated artifacts with:

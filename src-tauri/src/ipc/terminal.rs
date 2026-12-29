@@ -18,10 +18,10 @@ use tokio::{
 use crate::{
     adb::{server::ServerSupervisor, supervisor::TrackerSupervisor},
     terminal::{
-        CleanupState, DELIVERY_TIMEOUT, DeliveryFailure, DeliveryOutcome, ExecutionId,
-        ExecutionOutcome, ExecutionSnapshot, MAX_OUTPUT_CHUNK, OutputChannel, OutputChunk,
-        OutputStream, SessionId, SessionKind, SessionSnapshot, TerminalError, TerminalManager,
-        TerminalMetadataSnapshot,
+        AndroidShellSessionTarget, CleanupState, DELIVERY_TIMEOUT, DeliveryFailure,
+        DeliveryOutcome, ExecutionId, ExecutionOutcome, ExecutionSnapshot, MAX_OUTPUT_CHUNK,
+        OutputChannel, OutputChunk, OutputStream, SessionId, SessionKind, SessionSnapshot,
+        TerminalError, TerminalManager, TerminalMetadataSnapshot,
     },
 };
 
@@ -114,6 +114,16 @@ pub struct CreateLocalSessionRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateAndroidShellSessionRequest {
+    pub consumer_id: String,
+    pub serial: String,
+    pub transport_id: u32,
+    pub rows: u16,
+    pub columns: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WriteTerminalInputRequest {
     pub consumer_id: String,
     pub session_id: SessionId,
@@ -178,6 +188,7 @@ struct StreamEntry {
     consumer_id: String,
     control: Arc<StreamControl>,
     abort: AbortHandle,
+    startup_activation: Option<watch::Sender<bool>>,
 }
 
 struct BridgeState {
@@ -327,6 +338,39 @@ impl TerminalIpcBridge {
         stream: OutputStream,
         channel: Channel<TerminalOutputEnvelope>,
     ) -> Result<OutputSubscription, TerminalIpcError> {
+        self.attach_output_inner(consumer_id, session_id, execution_id, stream, channel, None)
+            .await
+    }
+
+    async fn attach_output_with_startup_activation(
+        self: &Arc<Self>,
+        consumer_id: &str,
+        session_id: SessionId,
+        execution_id: ExecutionId,
+        stream: OutputStream,
+        channel: Channel<TerminalOutputEnvelope>,
+        startup_activation: watch::Sender<bool>,
+    ) -> Result<OutputSubscription, TerminalIpcError> {
+        self.attach_output_inner(
+            consumer_id,
+            session_id,
+            execution_id,
+            stream,
+            channel,
+            Some(startup_activation),
+        )
+        .await
+    }
+
+    async fn attach_output_inner(
+        self: &Arc<Self>,
+        consumer_id: &str,
+        session_id: SessionId,
+        execution_id: ExecutionId,
+        stream: OutputStream,
+        channel: Channel<TerminalOutputEnvelope>,
+        startup_activation: Option<watch::Sender<bool>>,
+    ) -> Result<OutputSubscription, TerminalIpcError> {
         let key = StreamKey {
             session_id,
             execution_id,
@@ -386,6 +430,7 @@ impl TerminalIpcBridge {
                 consumer_id: consumer_id.to_owned(),
                 control: control.clone(),
                 abort,
+                startup_activation,
             },
         );
         drop(state);
@@ -440,6 +485,57 @@ impl TerminalIpcBridge {
         }
     }
 
+    pub async fn create_android_shell_session(
+        self: &Arc<Self>,
+        request: CreateAndroidShellSessionRequest,
+        channel: Channel<TerminalOutputEnvelope>,
+        server: Arc<ServerSupervisor>,
+        tracker: Arc<TrackerSupervisor>,
+    ) -> Result<OutputSubscription, TerminalIpcError> {
+        let _ownership = self.consumer_open.lock().await;
+        self.validate_consumer(&request.consumer_id).await?;
+        let (startup_activation, activation_rx) = watch::channel(false);
+        let (session_id, execution_id, stream) = self
+            .manager
+            .create_android_shell_session_with_activation(
+                AndroidShellSessionTarget {
+                    serial: request.serial,
+                    transport_id: request.transport_id,
+                    rows: request.rows,
+                    columns: request.columns,
+                },
+                server,
+                tracker,
+                activation_rx,
+            )
+            .await?;
+        match self
+            .attach_output_with_startup_activation(
+                &request.consumer_id,
+                session_id,
+                execution_id,
+                stream,
+                channel,
+                startup_activation,
+            )
+            .await
+        {
+            Ok(subscription) => Ok(subscription),
+            Err(error) => {
+                let _ = self
+                    .manager
+                    .cancel_execution(session_id, execution_id)
+                    .await;
+                if self.manager.close_session(session_id).await?
+                    == crate::terminal::CloseOutcome::CleanupUnresolved
+                {
+                    return Err(TerminalError::CleanupUnresolved.into());
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub async fn write_terminal_input(
         &self,
         request: WriteTerminalInputRequest,
@@ -447,10 +543,28 @@ impl TerminalIpcBridge {
         let _ownership = self.consumer_open.lock().await;
         self.validate_consumer(&request.consumer_id).await?;
         let accepted_bytes = request.bytes.len();
-        let sequence = self
-            .manager
-            .queue_local_shell_input(request.session_id, request.execution_id, &request.bytes)
-            .await?;
+        let session = self.manager.inspect_session(request.session_id).await?;
+        let sequence = match session.kind {
+            SessionKind::LocalInteractiveShell => {
+                self.manager
+                    .queue_local_shell_input(
+                        request.session_id,
+                        request.execution_id,
+                        &request.bytes,
+                    )
+                    .await?
+            }
+            SessionKind::InteractiveAndroidShell => {
+                self.manager
+                    .queue_android_shell_input(
+                        request.session_id,
+                        request.execution_id,
+                        &request.bytes,
+                    )
+                    .await?
+            }
+            _ => return Err(TerminalError::WrongSessionScope.into()),
+        };
         Ok(TerminalInputAcceptance {
             sequence: sequence.to_string(),
             accepted_bytes,
@@ -463,15 +577,31 @@ impl TerminalIpcBridge {
     ) -> Result<TerminalResizeResult, TerminalIpcError> {
         let _ownership = self.consumer_open.lock().await;
         self.validate_consumer(&request.consumer_id).await?;
-        let queued = self
-            .manager
-            .resize_local_shell(
-                request.session_id,
-                request.execution_id,
-                request.rows,
-                request.columns,
-            )
-            .await?;
+        let session = self.manager.inspect_session(request.session_id).await?;
+        let queued = match session.kind {
+            SessionKind::LocalInteractiveShell => {
+                self.manager
+                    .resize_local_shell(
+                        request.session_id,
+                        request.execution_id,
+                        request.rows,
+                        request.columns,
+                    )
+                    .await?
+            }
+            SessionKind::InteractiveAndroidShell => {
+                self.manager
+                    .resize_android_shell(
+                        request.session_id,
+                        request.execution_id,
+                        request.rows,
+                        request.columns,
+                    )
+                    .await?;
+                true
+            }
+            _ => return Err(TerminalError::WrongSessionScope.into()),
+        };
         Ok(if queued {
             TerminalResizeResult::Queued
         } else {
@@ -522,6 +652,9 @@ impl TerminalIpcBridge {
             .filter(|entry| entry.consumer_id == consumer_id)
             .ok_or(TerminalIpcError::InvalidAcknowledgement)?;
         entry.control.activated.send_replace(true);
+        if let Some(activation) = &entry.startup_activation {
+            activation.send_replace(true);
+        }
         Ok(())
     }
 
@@ -1015,6 +1148,26 @@ pub async fn adb_terminal_create_local_session(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub async fn adb_terminal_create_android_shell_session(
+    window: tauri::WebviewWindow,
+    request: CreateAndroidShellSessionRequest,
+    output: Channel<TerminalOutputEnvelope>,
+    bridge: State<'_, Arc<TerminalIpcBridge>>,
+    server: State<'_, Arc<ServerSupervisor>>,
+    tracker: State<'_, Arc<TrackerSupervisor>>,
+) -> Result<OutputSubscription, TerminalIpcError> {
+    ensure_main_window(&window)?;
+    bridge
+        .create_android_shell_session(
+            request,
+            output,
+            server.inner().clone(),
+            tracker.inner().clone(),
+        )
+        .await
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub async fn adb_terminal_write_input(
     window: tauri::WebviewWindow,
     request: WriteTerminalInputRequest,
@@ -1127,6 +1280,10 @@ pub async fn adb_terminal_start_execution(
         SessionKind::LocalInteractiveShell => {
             return Err(TerminalError::WrongSessionScope.into());
         }
+        // Android shell activation and byte controls are a later IPC milestone.
+        SessionKind::InteractiveAndroidShell => {
+            return Err(TerminalError::WrongSessionScope.into());
+        }
     };
     match bridge
         .attach_output(
@@ -1232,8 +1389,167 @@ fn parse_sequence(value: &str) -> Result<u64, TerminalIpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adb::{
+        devices::AdbDevice,
+        runtime::RuntimeManager,
+        server::ServerSupervisor,
+        supervisor::TrackerSupervisor,
+        supervisor::{TrackerSnapshot, TrackerStatus},
+    };
     use crate::terminal::SyntheticPlan;
     use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    fn android_binding_fixtures() -> (Arc<ServerSupervisor>, Arc<TrackerSupervisor>) {
+        let unique = format!("terminal-ipc-android-{}", std::process::id());
+        let runtime = Arc::new(
+            RuntimeManager::new(
+                std::env::temp_dir().join(format!("{unique}-config")),
+                std::env::temp_dir().join(format!("{unique}-data")),
+            )
+            .expect("temporary runtime manager should initialize"),
+        );
+        let server = Arc::new(ServerSupervisor::new(runtime));
+        server.mark_test_running();
+        let tracker = Arc::new(TrackerSupervisor::new());
+        tracker.set_test_snapshot(TrackerSnapshot {
+            status: TrackerStatus::Running,
+            initialized: true,
+            devices: vec![AdbDevice {
+                serial: "synthetic-android".into(),
+                state: "device".into(),
+                product: None,
+                model: None,
+                device: None,
+                transport_id: Some(41),
+                usb: None,
+            }],
+            ..TrackerSnapshot::default()
+        });
+        (server, tracker)
+    }
+
+    #[tokio::test]
+    async fn android_shell_creation_binds_exact_transport_and_waits_for_output_activation() {
+        let manager = Arc::new(TerminalManager::new());
+        let bridge = TerminalIpcBridge::new(manager.clone());
+        let lease = bridge.open_consumer().await.unwrap();
+        let (server, tracker) = android_binding_fixtures();
+        let channel = Channel::new(|_body| Ok(()));
+
+        let mismatch = bridge
+            .create_android_shell_session(
+                CreateAndroidShellSessionRequest {
+                    consumer_id: lease.consumer_id.clone(),
+                    serial: "synthetic-android".into(),
+                    transport_id: 42,
+                    rows: 24,
+                    columns: 80,
+                },
+                channel.clone(),
+                server.clone(),
+                tracker.clone(),
+            )
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(TerminalIpcError::Manager(TerminalError::DeviceBinding(_)))
+        ));
+        assert!(manager.metadata_snapshot().await.sessions.is_empty());
+
+        let invalid_size = bridge
+            .create_android_shell_session(
+                CreateAndroidShellSessionRequest {
+                    consumer_id: lease.consumer_id.clone(),
+                    serial: "synthetic-android".into(),
+                    transport_id: 41,
+                    rows: 0,
+                    columns: 80,
+                },
+                channel.clone(),
+                server.clone(),
+                tracker.clone(),
+            )
+            .await;
+        assert_eq!(
+            invalid_size,
+            Err(TerminalIpcError::Manager(
+                TerminalError::InvalidTerminalSize
+            ))
+        );
+
+        let subscription = bridge
+            .create_android_shell_session(
+                CreateAndroidShellSessionRequest {
+                    consumer_id: lease.consumer_id.clone(),
+                    serial: "synthetic-android".into(),
+                    transport_id: 41,
+                    rows: 24,
+                    columns: 80,
+                },
+                channel,
+                server.clone(),
+                tracker.clone(),
+            )
+            .await
+            .expect("valid exact transport should create an inactive session");
+        let metadata = manager.metadata_snapshot().await;
+        let session = metadata
+            .sessions
+            .iter()
+            .find(|session| session.id == subscription.session_id)
+            .expect("created session should be published");
+        assert_eq!(session.kind, SessionKind::InteractiveAndroidShell);
+        assert_eq!(session.device_binding.as_ref().unwrap().transport_id, 41);
+        let duplicate = bridge
+            .create_android_shell_session(
+                CreateAndroidShellSessionRequest {
+                    consumer_id: lease.consumer_id.clone(),
+                    serial: "synthetic-android".into(),
+                    transport_id: 41,
+                    rows: 24,
+                    columns: 80,
+                },
+                Channel::new(|_body| Ok(())),
+                server,
+                tracker,
+            )
+            .await;
+        assert_eq!(
+            duplicate,
+            Err(TerminalIpcError::Manager(
+                TerminalError::InteractiveAndroidShellAlreadyOpen
+            ))
+        );
+        let stale_input = bridge
+            .write_terminal_input(WriteTerminalInputRequest {
+                consumer_id: lease.consumer_id.clone(),
+                session_id: subscription.session_id,
+                execution_id: serde_json::from_str("\"999999\"").unwrap(),
+                bytes: vec![0, 255, 3],
+            })
+            .await;
+        assert_eq!(
+            stale_input,
+            Err(TerminalIpcError::Manager(TerminalError::InvalidExecution))
+        );
+        let execution = manager
+            .execution_snapshot(subscription.session_id, subscription.execution_id)
+            .await
+            .unwrap();
+        assert_eq!(execution.cleanup, CleanupState::Running);
+
+        // Consumer replacement exercises cancellation before output activation; the worker
+        // must not establish a transport until the output subscriber is ready.
+        let replacement = bridge.open_consumer().await.unwrap();
+        assert_ne!(lease.consumer_id, replacement.consumer_id);
+        let settled = manager
+            .wait_execution_cleanup(subscription.session_id, subscription.execution_id)
+            .await
+            .unwrap();
+        assert_eq!(settled.outcome, Some(ExecutionOutcome::Cancelled));
+        assert_eq!(settled.cleanup, CleanupState::Completed);
+        manager.shutdown().await;
+    }
 
     #[tokio::test]
     async fn channel_stream_waits_for_activation_and_acknowledges_binary_data_before_final() {

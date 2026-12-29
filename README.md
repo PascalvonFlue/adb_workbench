@@ -14,16 +14,16 @@ It's my little contribution to the Android development community. I'm building i
 
 ## What can it do?
 
-| Feature             | What you can do today                                                                                         |
-| ------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Device connectivity | Connect over USB or Wi-Fi, pair modern wireless debugging devices, and manage individual connections.         |
-| Nearby devices      | Discover advertised ADB services using mDNS, recognize existing connections, and choose where to connect.     |
-| Device workspaces   | Switch between devices, see their connection details, and work with their exact ADB transports.               |
-| Port mapping        | Inspect, create and remove TCP forward and reverse mappings, including mappings created outside Workbench.    |
-| ADB consoles        | Run supported ADB commands globally or against a specific device, with separate sessions and command history. |
-| Local terminal      | Open an interactive Linux system shell alongside your ADB work.                                               |
-| Runtime management  | Use an existing ADB installation, select a custom executable, or set up managed Platform Tools.               |
-| Diagnostics         | Inspect ADB runtime, server, discovery and connection status from the application.                            |
+| Feature             | What you can do today                                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Device connectivity | Connect over USB or Wi-Fi, pair modern wireless debugging devices, and manage individual connections.                 |
+| Nearby devices      | Discover advertised ADB services using mDNS, recognize existing connections, and choose where to connect.             |
+| Device workspaces   | Switch between devices, see their connection details, and work with their exact ADB transports.                       |
+| Port mapping        | Inspect, create and remove TCP forward and reverse mappings, including mappings created outside Workbench.            |
+| ADB consoles        | Run supported managed ADB commands globally or against a specific device, with separate sessions and command history. |
+| Interactive shells  | Explicitly open a shell on one selected Android transport or a Linux system shell.                                    |
+| Runtime management  | Use an existing ADB installation, select a custom executable, or set up managed Platform Tools.                       |
+| Diagnostics         | Inspect ADB runtime, server, discovery and connection status from the application.                                    |
 
 Workbench groups direct TCP/IP and Wireless TLS connections when it has verified evidence that they belong together. You can still select each connection independently. USB connections and other unassociated entries remain separate; Workbench does not guess which devices belong together.
 
@@ -65,17 +65,23 @@ Changing your selected device never silently changes the target of an existing t
 
 Workbench is designed for people who enjoy the command line _and_ people who would rather use a GUI.
 
-| Terminal                       | Availability    | Purpose                                                                                                                                      |
-| ------------------------------ | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Global ADB**                 | Implemented     | A managed console for global commands and supported explicitly targeted device commands using `-s SERIAL`.                                   |
-| **Device ADB**                 | Implemented     | A managed console bound to one exact device transport. No need to enter `-s` for every command.                                              |
-| **Local system shell**         | Linux           | An interactive shell on your computer, running with your normal OS user privileges.                                                          |
-| **Interactive Android shell**  | Planned         | A persistent interactive shell on an Android device.                                                                                         |
-| **Windows local system shell** | Not yet enabled | A native ConPTY implementation exists, but production availability remains disabled until native Windows acceptance and activation approval. |
+| Terminal                       | Availability                                                           | Purpose                                                                                                                                      |
+| ------------------------------ | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Global ADB**                 | Implemented                                                            | A managed console for global commands and supported explicitly targeted device commands using `-s SERIAL`.                                   |
+| **Device ADB**                 | Implemented                                                            | A managed console bound to one exact device transport. No need to enter `-s` for every command.                                              |
+| **Local system shell**         | Linux                                                                  | An interactive shell on your computer, running with your normal OS user privileges.                                                          |
+| **Interactive Android shell**  | Implemented; Linux acceptance reported, Windows native acceptance open | An explicit interactive shell on one exact, currently connected Android transport; the ADB server and device must support shell-v2.          |
+| **Windows local system shell** | Not yet enabled                                                        | A native ConPTY implementation exists, but production availability remains disabled until native Windows acceptance and activation approval. |
 
-Managed ADB consoles currently support a deliberately restricted command catalog. Examples include `version`, `devices -l`, `get-state`, `shell getprop`, `shell wm size`, `logcat`, and supported TCP mapping operations. Command availability depends on the console type; device operations in the Global ADB console require an explicit target.
+Managed ADB consoles currently support a deliberately restricted command catalog. Examples include `version`, `devices -l`, `get-state`, `shell getprop`, `shell wm size`, `logcat`, and supported TCP mapping operations. Command availability depends on the console type; device operations in the Global ADB console require an explicit target. Interactive Android shells are separate sessions and are not part of that managed command catalog.
 
-These are not an unrestricted ADB command passthrough or a complete interactive Android shell. The supported catalog and its execution rules are documented in [Terminal Architecture](docs/TERMINAL_ARCHITECTURE.md).
+Managed ADB consoles are not unrestricted ADB command passthroughs. To create an interactive Android shell, use the terminal creation action and choose **Android Shell**, then select a device. If a grouped device has multiple eligible transports, select the exact transport; Workbench does not choose an alternate transport automatically. The selected ADB server and device must support shell-v2. If they do not, Workbench reports the unsupported capability without falling back to another transport or shell mode.
+
+Linux is the primary host and successful Android shell interaction has been reported there. Native Windows/WebView2 acceptance is still outstanding, and the reported interaction does not establish compatibility across Android models or ADB server versions.
+
+The shell appears in its device group. Its output area resizes with the terminal workspace, and command entry stays at the bottom. **Send line** queues UTF-8 text followed by Enter; the device shell provides the echo. Use xterm directly for interactive programs, passwords, tab completion, shell-native history and control characters such as Ctrl+C. A displayed exit status is the status reported by the remote shell. Local cancellation or transport loss closes the Workbench session, but cannot always establish whether an already accepted command stopped running remotely.
+
+Local system shells also provide **Send line** and direct xterm interaction, and run with the host user's privileges. Windows local system shells remain disabled. Managed consoles instead use **Run**, their validated command catalog and per-session command history. See [Terminal Architecture](docs/TERMINAL_ARCHITECTURE.md) and [Security](docs/ADB_SECURITY.md) for execution and trust boundaries.
 
 ## Why another ADB tool?
 
@@ -180,17 +186,17 @@ After a candidate reaches the `test` branch and both platform builds pass, downl
 
 The core workbench, connectivity tools and managed terminal infrastructure are implemented, and a dedicated quality review has been completed. Linux is the primary development and practical testing platform. Windows compilation has been verified, but native Windows runtime and WebView2 acceptance remain outstanding.
 
-The final quality review on 27 December 2026 recorded:
+The DS6 integration and security review on 29 December 2026 recorded:
 
-- **370 passing Rust tests** and four intentionally ignored, opt-in benchmarks.
-- **75 passing frontend tests** across 21 files.
-- Passing type checks, lint, production build and synthetic policy checks.
+- **409 passing Rust tests** and six ignored tests (including opt-in benchmarks).
+- **94 passing frontend tests**.
+- Passing stable Rust checks, strict Clippy, Rust 1.92 compatibility checks, Windows GNU cross-compilation, frontend type checks, lint, production build and terminal policy checks.
+- The maintainer reported successful practical Linux Android shell interaction, terminal resizing, Ctrl+C, exit-status presentation and visual approval of the shared command-entry layout.
 
-These are verified synthetic test results, not a claim that every native platform scenario or release requirement has been accepted.
+The Linux Android shell acceptance is maintainer-reported. Automated results are synthetic; native Windows/WebView2 acceptance and broader device/platform coverage remain open.
 
 There's still plenty I would love to build:
 
-- Persistent interactive Android shells.
 - Broader managed ADB command support.
 - A dedicated Logcat viewer.
 - Application and package management.

@@ -484,9 +484,12 @@ function isTerminalSessionSnapshot(value: unknown): value is TerminalSessionSnap
 		!('id' in value) ||
 		!isTerminalId(value.id) ||
 		!('kind' in value) ||
-		!['globalAdbConsole', 'deviceAdbConsole', 'localInteractiveShell'].includes(
-			String(value.kind)
-		) ||
+		![
+			'globalAdbConsole',
+			'deviceAdbConsole',
+			'localInteractiveShell',
+			'interactiveAndroidShell'
+		].includes(String(value.kind)) ||
 		!('lifecycle' in value) ||
 		!['idle', 'executing', 'closing'].includes(String(value.lifecycle)) ||
 		!('latestExecution' in value) ||

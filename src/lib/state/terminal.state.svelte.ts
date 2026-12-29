@@ -1,4 +1,4 @@
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type {
 	TerminalId,
 	TerminalMetadataSnapshot,
@@ -12,6 +12,7 @@ import {
 	cancelTerminalExecution,
 	closeTerminalSession,
 	createDeviceTerminalSession,
+	createAndroidShellTerminalSession,
 	createGlobalTerminalSession,
 	createTerminalOutputChannel,
 	listTerminalSessions,
@@ -71,6 +72,10 @@ interface ActiveStream {
 	processing: Promise<void>;
 }
 
+function isInteractiveSession(kind: TerminalSessionSnapshot['kind']): boolean {
+	return kind === 'localInteractiveShell' || kind === 'interactiveAndroidShell';
+}
+
 function createTerminalState() {
 	let initialized = $state(false);
 	let initializing = $state(false);
@@ -109,6 +114,7 @@ function createTerminalState() {
 	const stores = new SvelteMap<TerminalId, TerminalOutputStore>();
 	const histories = new SvelteMap<TerminalId, string[]>();
 	const streams = new SvelteMap<TerminalId, ActiveStream>();
+	const androidShellCreations = new SvelteSet<string>();
 	const autoSessions = new TerminalAutoSessionCoordinator({
 		createGlobal: createGlobalTerminalSession,
 		createDevice: createDeviceTerminalSession,
@@ -185,7 +191,7 @@ function createTerminalState() {
 		if (!isNewerTerminalRevision(snapshot.revision, next.revision)) return;
 		// Create presentation stores before publishing metadata to Svelte rendering.
 		for (const session of next.sessions) {
-			if (session.kind !== 'localInteractiveShell') provisionSessionStore(session.id);
+			if (!isInteractiveSession(session.kind)) provisionSessionStore(session.id);
 		}
 		snapshot = next;
 		const live = new Set(next.sessions.map((session) => session.id));
@@ -435,6 +441,90 @@ function createTerminalState() {
 		return id;
 	}
 
+	async function createAndroidShellSession(serial: string, transportId: number) {
+		if (!consumerId || !available) throw new Error('Terminal consumer is unavailable.');
+		const key = `${serial}\u0000${transportId}`;
+		const duplicate =
+			androidShellCreations.has(key) ||
+			snapshot.sessions.some(
+				(item) =>
+					item.kind === 'interactiveAndroidShell' &&
+					item.deviceBinding?.serial === serial &&
+					item.deviceBinding.transportId === transportId &&
+					item.deviceBinding.status.state !== 'invalidated'
+			);
+		if (duplicate) throw new Error('An Android shell is already open for this exact transport.');
+		androidShellCreations.add(key);
+		const owner = consumerId;
+		const token = generation;
+		const selectionAtStart = selectionEpoch;
+		const channel = createTerminalOutputChannel(() => {});
+		let stream: ActiveStream | null = null;
+		let subscription: Awaited<ReturnType<typeof createAndroidShellTerminalSession>> | null = null;
+		try {
+			subscription = await createAndroidShellTerminalSession(
+				{ consumerId: owner, serial, transportId, rows: 24, columns: 80 },
+				channel
+			);
+			if (
+				token !== generation ||
+				owner !== consumerId ||
+				subscription.consumerId !== owner ||
+				!/^[1-9]\d*$/.test(subscription.sessionId) ||
+				!/^[1-9]\d*$/.test(subscription.executionId) ||
+				!/^\d+$/.test(subscription.firstSequence)
+			)
+				throw new Error('The Android shell subscription did not match its consumer.');
+			reconcile(await listTerminalSessions());
+			const session = snapshot.sessions.find((item) => item.id === subscription!.sessionId);
+			if (
+				!session ||
+				session.kind !== 'interactiveAndroidShell' ||
+				session.deviceBinding?.serial !== serial ||
+				session.deviceBinding.transportId !== transportId
+			)
+				throw new Error('The Android shell was not registered for the selected transport.');
+			if (selectionEpoch === selectionAtStart) selectedSessionId = session.id;
+			stream = {
+				consumerId: owner,
+				sessionId: subscription.sessionId,
+				executionId: subscription.executionId,
+				expectedSequence: subscription.firstSequence,
+				channel,
+				settled: false,
+				interactive: true,
+				processing: Promise.resolve()
+			};
+			streams.set(stream.executionId, stream);
+			attachStreamChannel(stream, null);
+			const renderer = await activateAfterRendererReady(
+				() => waitForInteractiveRenderer(stream!.sessionId, 3_500),
+				async () => {
+					if (token !== generation || stream!.settled || consumerId !== owner)
+						throw new Error('Terminal consumer changed during Android shell creation.');
+					await activateTerminalOutput(owner, stream!.sessionId, stream!.executionId);
+				}
+			);
+			if (selectionEpoch === selectionAtStart) selectedSessionId = stream.sessionId;
+			renderer.focus();
+			return stream.sessionId;
+		} catch (cause) {
+			channel.onmessage = () => {};
+			if (stream) {
+				stream.settled = true;
+				streams.delete(stream.executionId);
+			}
+			const sessionId = stream?.sessionId ?? subscription?.sessionId;
+			const executionId = stream?.executionId ?? subscription?.executionId;
+			if (sessionId && executionId)
+				await cancelTerminalExecution(owner, sessionId, executionId).catch(() => {});
+			if (sessionId) await closeTerminalSession(owner, sessionId).catch(() => {});
+			throw cause;
+		} finally {
+			androidShellCreations.delete(key);
+		}
+	}
+
 	async function startExecution(
 		sessionId: TerminalId,
 		command: string,
@@ -442,8 +532,8 @@ function createTerminalState() {
 	) {
 		const session = snapshot.sessions.find((item) => item.id === sessionId);
 		if (!session || !consumerId || !available) throw new Error('Terminal is unavailable');
-		if (session.kind === 'localInteractiveShell') {
-			throw new Error('Interactive local shell execution is not available in the managed console.');
+		if (isInteractiveSession(session.kind)) {
+			throw new Error('Interactive shell input is not available in the managed console.');
 		}
 		if (
 			session.lifecycle !== 'idle' ||
@@ -544,7 +634,7 @@ function createTerminalState() {
 		}
 		const session = snapshot.sessions.find((item) => item.id === stream.sessionId);
 		if (stream.interactive) {
-			if (raw.message.channel !== 'terminal' || session?.kind !== 'localInteractiveShell') {
+			if (raw.message.channel !== 'terminal' || !session || !isInteractiveSession(session.kind)) {
 				throw new Error('The interactive output channel did not match its local session.');
 			}
 			const renderer = getInteractiveRenderer(stream.sessionId);
@@ -581,7 +671,7 @@ function createTerminalState() {
 						: Promise.resolve()
 			);
 		} else {
-			if (raw.message.channel === 'terminal' || session?.kind === 'localInteractiveShell') {
+			if (raw.message.channel === 'terminal' || (session && isInteractiveSession(session.kind))) {
 				throw new Error('An interactive output message was routed to a managed console.');
 			}
 			if (!store) throw new Error('The managed output store is unavailable.');
@@ -710,7 +800,8 @@ function createTerminalState() {
 		if (
 			!consumerId ||
 			!available ||
-			session?.kind !== 'localInteractiveShell' ||
+			!session ||
+			!isInteractiveSession(session.kind) ||
 			session.latestExecution?.id !== executionId ||
 			session.latestExecution.cleanup !== 'running'
 		)
@@ -733,7 +824,8 @@ function createTerminalState() {
 		if (
 			!consumerId ||
 			!available ||
-			session?.kind !== 'localInteractiveShell' ||
+			!session ||
+			!isInteractiveSession(session.kind) ||
 			session.latestExecution?.id !== executionId ||
 			session.latestExecution.cleanup !== 'running'
 		)
@@ -987,6 +1079,7 @@ function createTerminalState() {
 		createDeviceSession,
 		localShellAvailability,
 		createLocalShellSession,
+		createAndroidShellSession,
 		sendInteractiveInput,
 		resizeInteractive,
 		startExecution,
