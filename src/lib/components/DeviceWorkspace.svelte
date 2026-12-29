@@ -7,9 +7,10 @@
 		getDeviceStateLabel
 	} from '#lib/utils/device.utils.ts';
 	import { Tabs } from '@skeletonlabs/skeleton-svelte';
-	import { Smartphone, LayoutDashboard, Network } from 'lucide-svelte';
+	import { Smartphone, LayoutDashboard, Network, PackageOpen } from 'lucide-svelte';
 	import DeviceConnectivity from './device/DeviceConnectivity.svelte';
 	import DeviceOverview from './device/DeviceOverview.svelte';
+	import DeviceApplications from './device/DeviceApplications.svelte';
 
 	const device = $derived(deviceState.selectedDevice);
 	const selectedKey = $derived(
@@ -71,6 +72,11 @@
 						<span>Connectivity</span>
 					</Tabs.Trigger>
 
+					<Tabs.Trigger value="applications">
+						<PackageOpen size={16} />
+						<span>Applications</span>
+					</Tabs.Trigger>
+
 					<Tabs.Indicator />
 				</Tabs.List>
 
@@ -83,6 +89,12 @@
 				<Tabs.Content value="connectivity">
 					<div class="pt-4">
 						<DeviceConnectivity {device} active={activeTab === 'connectivity'} />
+					</div>
+				</Tabs.Content>
+
+				<Tabs.Content value="applications">
+					<div class="pt-4">
+						<DeviceApplications {device} active={activeTab === 'applications'} />
 					</div>
 				</Tabs.Content>
 			</Tabs>
