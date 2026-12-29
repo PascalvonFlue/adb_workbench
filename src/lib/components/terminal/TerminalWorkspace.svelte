@@ -28,6 +28,7 @@
 	import { getDeviceConnectionLabel, getDeviceName } from '#lib/utils/device.utils.ts';
 	import { sanitizeTerminalText } from '#lib/state/terminalOutputStore.ts';
 	import type { TerminalSessionSnapshot } from '#lib/types/terminal.types.ts';
+	import CommandEntry from '#lib/components/terminal/CommandEntry.svelte';
 	import InteractiveTerminal from '#lib/components/terminal/InteractiveTerminal.svelte';
 
 	interface Props {
@@ -37,7 +38,7 @@
 
 	let showNew = $state(false);
 	let showClose = $state<TerminalSessionSnapshot | null>(null);
-	let newKind = $state<'global' | 'device' | 'local'>('global');
+	let newKind = $state<'global' | 'device' | 'android' | 'local'>('global');
 	let localAvailability = $state<{ supported: boolean } | null>(null);
 	let localAvailabilityError = $state(false);
 	let createBusy = $state(false);
@@ -46,7 +47,6 @@
 	let command = $state('');
 	let actionError = $state<string | null>(null);
 	let outputElement = $state<HTMLDivElement | null>(null);
-	let commandElement = $state<HTMLInputElement | null>(null);
 	let followOutput = $state(true);
 	let showLatest = $state(false);
 	let historyIndex = $state<number | null>(null);
@@ -84,7 +84,9 @@
 	);
 	const deviceTerminalPresentation = $derived.by(() => {
 		const deviceSessions = terminalState.sessions.filter(
-			(session) => session.kind === 'deviceAdbConsole' && session.deviceBinding
+			(session) =>
+				(session.kind === 'deviceAdbConsole' || session.kind === 'interactiveAndroidShell') &&
+				session.deviceBinding
 		);
 		const assigned = new SvelteSet<string>();
 		const entries = devicePresentationState.entries.map((entry) => {
@@ -179,7 +181,7 @@
 		createBusy = true;
 		try {
 			if (newKind === 'global') await terminalState.createGlobalSession();
-			else if (newKind === 'device') {
+			else if (newKind === 'device' || newKind === 'android') {
 				let requested: [string, number] | null = null;
 				try {
 					const parsed: unknown = JSON.parse(deviceTarget);
@@ -200,7 +202,9 @@
 					: null;
 				if (!device || device.transportId === null)
 					throw new Error('Select a currently available device.');
-				await terminalState.createDeviceSession(device.serial, device.transportId);
+				if (newKind === 'android')
+					await terminalState.createAndroidShellSession(device.serial, device.transportId);
+				else await terminalState.createDeviceSession(device.serial, device.transportId);
 			} else await terminalState.createLocalShellSession();
 			showNew = false;
 		} catch (cause) {
@@ -323,7 +327,11 @@
 				terminalSessionDeviceLabel(session.deviceBinding, deviceState.devices, deviceState.stale)
 			).slice(0, 256);
 		}
-		return session.kind === 'localInteractiveShell' ? 'System shell' : 'Global ADB';
+		return session.kind === 'localInteractiveShell'
+			? 'System shell'
+			: session.kind === 'interactiveAndroidShell'
+				? 'Android shell'
+				: 'Global ADB';
 	}
 
 	function currentDeviceName(session: TerminalSessionSnapshot): string {
@@ -461,9 +469,7 @@
 										{#each item.sessions as session, index (session.id)}
 											{@render deviceTerminalButton(
 												session,
-												item.sessions.length > 1
-													? `${connection} · Session ${index + 1}`
-													: connection,
+												`${session.kind === 'interactiveAndroidShell' ? 'Android shell' : 'ADB console'} · ${connection}${item.sessions.length > 1 ? ` · Session ${index + 1}` : ''}`,
 												getDeviceName(item.member.device)
 											)}
 										{/each}
@@ -482,6 +488,28 @@
 											<span class="min-w-0 flex-1 truncate">{connection} · Create console</span>
 										</button>
 									{/if}
+									{#if item.member.device.state === 'device' && item.member.device.transportId !== null}
+										{@const shellOpen = terminalState.sessions.some(
+											(candidate) =>
+												candidate.kind === 'interactiveAndroidShell' &&
+												candidate.deviceBinding?.serial === item.member.device.serial &&
+												candidate.deviceBinding?.transportId === item.member.device.transportId
+										)}
+										<button
+											class="hover:bg-surface-100-800 flex w-full items-center gap-2 rounded-container px-2 py-1.5 text-left text-xs disabled:opacity-50"
+											disabled={shellOpen || createBusy}
+											onclick={() => {
+												newKind = 'android';
+												deviceTarget = JSON.stringify([
+													item.member.device.serial,
+													item.member.device.transportId
+												]);
+												void openNewDialog();
+											}}
+										>
+											<Plus size={13} />{shellOpen ? 'Android shell open' : 'Create Android shell'}
+										</button>
+									{/if}
 								{/each}
 							</div>
 						{:else}
@@ -491,7 +519,7 @@
 							{#each item.sessions as session, index (session.id)}
 								{@render deviceTerminalButton(
 									session,
-									`${name} · ${connection}${item.sessions.length > 1 ? ` · Session ${index + 1}` : ''}`,
+									`${name} · ${session.kind === 'interactiveAndroidShell' ? 'Android shell' : 'ADB console'} · ${connection}${item.sessions.length > 1 ? ` · Session ${index + 1}` : ''}`,
 									name
 								)}
 							{/each}
@@ -636,7 +664,7 @@
 						</span>
 					</div>
 					<div class="flex shrink-0 items-center gap-0.5">
-						{#if selected.kind !== 'localInteractiveShell'}
+						{#if selected.kind !== 'localInteractiveShell' && selected.kind !== 'interactiveAndroidShell'}
 							<button
 								class="preset-ghost-surface btn-icon btn-icon-sm"
 								title="Clear output"
@@ -665,7 +693,7 @@
 									<ArrowDownToLine size={14} />
 								</button>{/if}
 						{/if}
-						{#if activeExecution && selected.kind === 'localInteractiveShell'}
+						{#if activeExecution && (selected.kind === 'localInteractiveShell' || selected.kind === 'interactiveAndroidShell')}
 							<button
 								class="btn-icon preset-tonal-error btn-icon-sm"
 								title={selected.kind === 'localInteractiveShell' ? 'Stop shell' : 'Stop execution'}
@@ -696,7 +724,7 @@
 						Original device connection lost. Open a new terminal.
 					</div>
 				{/if}
-				{#if selected.kind !== 'localInteractiveShell'}
+				{#if selected.kind !== 'localInteractiveShell' && selected.kind !== 'interactiveAndroidShell'}
 					<div
 						bind:this={outputElement}
 						onscroll={onOutputScroll}
@@ -728,54 +756,30 @@
 							{copyMessage}
 						</div>{/if}
 					<div class="shrink-0 border-t border-surface-200-800 p-1.5">
-						<div class="flex min-w-0 items-center gap-1.5">
-							<label class="sr-only" for="terminal-command">Command after adb</label>
-							<div
-								class="input flex min-w-0 flex-1 items-center gap-1.5 focus-within:ring-primary-500"
-								title={boundSerial ? `$adb@${sanitizeTerminalText(boundSerial)}` : '$adb'}
-							>
-								<span class="shrink-0 font-mono font-semibold text-primary-500" aria-hidden="true">
-									$adb
-								</span>
-								{#if boundSerial}<span
-										class="max-w-24 shrink font-mono text-primary-500 sm:max-w-40"
-										title={`Bound to ${sanitizeTerminalText(boundSerial)}`}
-										aria-label={`Bound device ${sanitizeTerminalText(sessionDeviceLabel(selected))}; identifier ${sanitizeTerminalText(boundSerial)}`}
-									>
-										@{sanitizeTerminalText(
-											(boundPromptIdentity ?? terminalDeviceLabel(boundSerial, 18)).replace(
-												/\s+/g,
-												''
-											)
-										)}
-									</span>{/if}
-								<input
-									bind:this={commandElement}
-									value={command}
-									oninput={(event) => handleCommandInput(event.currentTarget.value)}
-									onkeydown={handleInputKey}
-									id="terminal-command"
-									class="min-w-0 flex-1 input-ghost font-mono focus:outline-none"
-									placeholder={selected.kind === 'globalAdbConsole' ? 'version' : 'get-state'}
-									disabled={!canRun}
-									autocomplete="off"
-									spellcheck="false"
-								/>
-							</div>
-							{#if activeExecution}<button
-									class="btn preset-tonal-error btn-sm"
-									onclick={() => terminalState.cancelExecution(selected)}
-								>
-									Stop
-								</button>
-							{:else}<button
-									class="preset-filled-primary btn btn-sm"
-									disabled={!canRun || !command.trim()}
-									onclick={() => runCommand()}
-								>
-									Run
-								</button>{/if}
-						</div>
+						<CommandEntry
+							value={command}
+							prefix="$adb"
+							prefixIdentity={boundSerial
+								? `@${sanitizeTerminalText((boundPromptIdentity ?? terminalDeviceLabel(boundSerial, 18)).replace(/\s+/g, ''))}`
+								: null}
+							prefixIdentityAriaLabel={boundSerial
+								? `Bound device ${sanitizeTerminalText(sessionDeviceLabel(selected))}; identifier ${sanitizeTerminalText(boundSerial)}`
+								: null}
+							prefixTitle={boundSerial ? `$adb@${sanitizeTerminalText(boundSerial)}` : '$adb'}
+							ariaLabel="Command after adb"
+							placeholder={selected.kind === 'globalAdbConsole' ? 'version' : 'get-state'}
+							actionLabel={activeExecution ? 'Stop' : 'Run'}
+							actionKind={activeExecution ? 'button' : 'submit'}
+							actionDisabled={activeExecution ? false : !canRun || !command.trim()}
+							actionTone={activeExecution ? 'error' : 'primary'}
+							disabled={!canRun}
+							onValueChange={handleCommandInput}
+							onKeydown={handleInputKey}
+							onSubmit={() => {
+								void runCommand();
+							}}
+							onAction={() => terminalState.cancelExecution(selected)}
+						/>
 					</div>
 				{:else if !activeExecution}<div
 						class="shrink-0 border-b border-surface-200-800 px-2 py-1 text-xs"
@@ -784,10 +788,12 @@
 						Shell exited
 					</div>
 				{/if}
-				{#each terminalState.sessions.filter((item) => item.kind === 'localInteractiveShell') as localSession (localSession.id)}
+				{#each terminalState.sessions.filter((item) => item.kind === 'localInteractiveShell' || item.kind === 'interactiveAndroidShell') as localSession (localSession.id)}
 					<InteractiveTerminal
 						session={localSession}
-						visible={selected.kind === 'localInteractiveShell' && selected.id === localSession.id}
+						visible={(selected.kind === 'localInteractiveShell' ||
+							selected.kind === 'interactiveAndroidShell') &&
+							selected.id === localSession.id}
 						panelVisible={visible}
 					/>
 				{/each}
@@ -831,6 +837,13 @@
 					Device ADB Console
 				</button>
 				<button
+					class="btn flex-1 {newKind === 'android' ? 'preset-filled-primary' : 'preset-tonal'}"
+					onclick={() => {
+						newKind = 'android';
+					}}
+				>
+					Android Shell
+				</button><button
 					class="btn flex-1 {newKind === 'local' ? 'preset-filled-primary' : 'preset-tonal'}"
 					onclick={() => (newKind = 'local')}
 				>
@@ -854,10 +867,11 @@
 						Local interactive shells are currently available on Linux only.
 					</p>{/if}
 			{/if}
-			{#if newKind === 'device'}
+			{#if newKind === 'device' || newKind === 'android'}
 				<p class="text-sm">
-					This console is permanently bound to the chosen device identity. Its binding cannot be
-					changed later.
+					{newKind === 'android'
+						? 'This opens an interactive remote shell on exactly the selected transport. Input and output are not saved.'
+						: 'This console is permanently bound to the chosen device identity. Its binding cannot be changed later.'}
 				</p>
 				<label class="label">
 					<span>Available device</span><select
@@ -888,11 +902,17 @@
 					class="preset-filled-primary btn"
 					disabled={createBusy ||
 						!terminalState.available ||
-						(newKind === 'device' && !deviceTarget) ||
+						((newKind === 'device' || newKind === 'android') && !deviceTarget) ||
 						(newKind === 'local' && localAvailability?.supported !== true)}
 					onclick={() => createSession()}
 				>
-					{createBusy ? 'Creating…' : newKind === 'local' ? 'Open Local Shell' : 'Create Console'}
+					{createBusy
+						? 'Creating…'
+						: newKind === 'local'
+							? 'Open Local Shell'
+							: newKind === 'android'
+								? 'Open Android Shell'
+								: 'Create Console'}
 				</button>
 			</footer>
 		</Dialog.Content>

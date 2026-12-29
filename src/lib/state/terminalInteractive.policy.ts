@@ -22,6 +22,24 @@ export function encodeInteractiveText(input: string): Uint8Array | null {
 	return scratch.slice(0, result.written);
 }
 
+/** Encodes one user-entered line and its Enter carriage return within the existing pending-byte limit. */
+export function encodeInteractiveLine(input: string): Uint8Array | null {
+	if (input.length === 0) return null;
+	for (const character of input) {
+		const code = character.codePointAt(0)!;
+		if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029)
+			return null;
+	}
+	const bytes = new Uint8Array(INTERACTIVE_INPUT_MAX_PENDING_BYTES);
+	const result = interactiveTextEncoder.encodeInto(
+		input,
+		bytes.subarray(0, INTERACTIVE_INPUT_MAX_PENDING_BYTES - 1)
+	);
+	if (result.read !== input.length) return null;
+	bytes[result.written] = 0x0d;
+	return bytes.slice(0, result.written + 1);
+}
+
 /** xterm's binary event is a Latin-1 string whose code units represent exact octets. */
 export function encodeInteractiveBinary(input: string): Uint8Array | null {
 	if (input.length > INTERACTIVE_INPUT_MAX_PENDING_BYTES) return null;

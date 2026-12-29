@@ -289,6 +289,11 @@ impl ServerSupervisor {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_test_stopping(&self) {
+        self.publish(LifecycleState::Stopping, None, None);
+    }
+
     pub fn runtime_manager(&self) -> &std::sync::Arc<RuntimeManager> {
         &self.runtime
     }

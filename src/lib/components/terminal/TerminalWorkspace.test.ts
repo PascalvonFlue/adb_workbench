@@ -35,6 +35,17 @@ function deviceSession(id: string, serial: string, transportId: number): Termina
 	};
 }
 
+function expectManagedOutputAboveBottomEntry() {
+	const output = screen.getByRole('log', { name: 'Terminal output' });
+	const sessionLayout = output.parentElement!;
+	const form = sessionLayout.querySelector('form');
+	expect(form).not.toBeNull();
+	expect(output.compareDocumentPosition(form!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+	expect(form!.parentElement).toBe(sessionLayout.lastElementChild);
+	expect(sessionLayout.classList.contains('flex-1')).toBe(true);
+	expect(sessionLayout.classList.contains('min-h-0')).toBe(true);
+}
+
 function tracker(revision: number, devices: TrackerSnapshot['devices']): TrackerSnapshot {
 	return {
 		revision,
@@ -288,6 +299,7 @@ test('production terminal initialization, designated sessions, rendering, bindin
 		const secondStore = terminalState.getOutputStore(secondGlobalId);
 		expect(secondStore).toBeTruthy();
 		expect(screen.getByRole('log', { name: 'Terminal output' })).toBeTruthy();
+		expectManagedOutputAboveBottomEntry();
 		expect(errors).toEqual([]);
 		expect(startRequests).toHaveLength(0);
 
@@ -340,10 +352,22 @@ test('production terminal initialization, designated sessions, rendering, bindin
 		)!;
 		expect(sessionA.deviceBinding).toMatchObject({ serial: 'SERIAL-A', transportId: 11 });
 		expect(sessionB.deviceBinding).toMatchObject({ serial: 'SERIAL-B', transportId: 12 });
+		// Android shell creation is explicit and offers one exact transport for grouped peers.
+		await fireEvent.click(screen.getByRole('button', { name: 'New Terminal' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Android Shell' }));
+		const shellTransportSelect = screen.getByRole('combobox', { name: 'Available device' });
+		const shellTransportOptions = Array.from(shellTransportSelect.querySelectorAll('option')).map(
+			(option) => option.value
+		);
+		expect(shellTransportOptions).toContain(JSON.stringify(['SERIAL-A', 11]));
+		expect(shellTransportOptions).toContain(JSON.stringify(['SERIAL-B', 12]));
+		expect((shellTransportSelect as HTMLSelectElement).value).toBe('');
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 		expect(screen.getByRole('button', { name: /Pixel 8.*SERIAL-A/i })).toBeTruthy();
 		expect(screen.getByRole('button', { name: /Pixel 8.*SERIAL-B/i })).toBeTruthy();
 		terminalState.syncWorkspaceSelection('devices', 'SERIAL-A', 11);
 		await waitFor(() => expect(terminalState.selectedSessionId).toBe(sessionA.id));
+		expectManagedOutputAboveBottomEntry();
 		terminalState.syncWorkspaceSelection('devices', 'SERIAL-B', 12);
 		await waitFor(() => expect(terminalState.selectedSessionId).toBe(sessionB.id));
 		terminalState.selectSession(defaultId);

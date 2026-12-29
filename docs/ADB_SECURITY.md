@@ -26,7 +26,11 @@ TCP mapping mutations use the shared operation owner and mutation gate. Creation
 
 The explicit local shell runs with the current user's host privileges and is not a sandbox. It accepts no frontend-supplied executable, arguments, environment, working directory or handles. Linux uses the platform PTY worker. Windows ConPTY production availability remains disabled pending native lifecycle tests and separate activation approval. Windows named-pipe access is scoped to the current logon SID; this does not isolate the shell from peer processes in that logon session. The Linux worker cannot guarantee termination of ordinary background jobs in another process group after direct-shell exit.
 
+Interactive Android shells are separate from managed ADB consoles. Creation requires an explicit exact current transport and shell-v2 support; the backend validates both. Shell input executes with the authority exposed by the selected transport's device-side ADB shell service, while managed ADB commands remain restricted to their Rust-enforced catalog. **Send line** uses a bounded queue and does not enter managed command history or Workbench logs. Local queue acceptance does not prove remote execution. On cancellation or transport loss, whether a command already accepted by Android has stopped can be uncertain; Workbench does not retry it or switch transports.
+
 ADB server stdout/stderr is untrusted and may be sensitive. Keep only bounded transient startup data, classify it to safe fixed diagnostics, and do not publish raw output through IPC or persist it. Terminal output is bounded and transient; raw local-shell bytes are not sent through managed plain-text rendering.
+
+Android shell output is also untrusted terminal protocol data. Preserve the xterm protections that block OSC clipboard access (52), terminal title changes (0/1/2), hyperlinks (8), and WebView window options. Interactive terminal output and submitted lines are transient and are not written to application logs or managed command history. These checks have synthetic coverage; native WebKitGTK and WebView2 behavior still requires platform acceptance.
 
 ## Native picker and capabilities
 

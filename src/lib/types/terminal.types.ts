@@ -6,7 +6,8 @@ export type TerminalId = string;
 export type TerminalRevision = string;
 export type TerminalSequence = string;
 
-export type TerminalSessionKind = 'globalAdbConsole' | 'deviceAdbConsole' | 'localInteractiveShell';
+export type TerminalSessionKind =
+	'globalAdbConsole' | 'deviceAdbConsole' | 'localInteractiveShell' | 'interactiveAndroidShell';
 export type TerminalSessionLifecycle = 'idle' | 'executing' | 'closing';
 export type TerminalCleanupState = 'running' | 'cancellationRequested' | 'completed' | 'unresolved';
 
@@ -151,6 +152,14 @@ export interface CreateLocalTerminalSessionRequest {
 	columns: number;
 }
 
+export interface CreateAndroidShellTerminalSessionRequest {
+	consumerId: string;
+	serial: string;
+	transportId: number;
+	rows: number;
+	columns: number;
+}
+
 export interface WriteTerminalInputRequest {
 	consumerId: string;
 	sessionId: TerminalId;
@@ -194,6 +203,8 @@ export type TerminalError =
 	| { kind: 'inputBackpressure' }
 	| { kind: 'inputClosed' }
 	| { kind: 'invalidTerminalSize' }
+	| { kind: 'interactiveShellUnavailable' }
+	| { kind: 'interactiveAndroidShellAlreadyOpen' }
 	| { kind: 'outputChunkTooLarge' }
 	| { kind: 'outputPlanTooLarge' }
 	| {

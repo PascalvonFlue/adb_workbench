@@ -16,11 +16,12 @@ use crate::adb::{
 };
 
 use super::{
-    BoundedOutputWriter, ExecutionOutcome, MappingInvalidationEmitter, OutputBuffer, Session,
-    SessionId, SessionKind, TerminalError, TerminalManager,
+    BoundedOutputWriter, ExecutionOutcome, MappingInvalidationEmitter, OutputBuffer, OutputChannel,
+    Session, SessionId, SessionKind, TerminalError, TerminalManager,
 };
 
 mod shell;
+pub(super) use shell::interactive::{InteractiveShellControl, InteractiveShellError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceAdbOperation {
@@ -121,6 +122,18 @@ pub(super) enum DeviceExecutionContext {
 }
 
 impl DeviceBinding {
+    pub(super) fn transport_id(&self) -> u32 {
+        self.transport_id
+    }
+
+    pub(super) fn matches_target(&self, serial: &str, transport_id: u32) -> bool {
+        self.serial == serial && self.transport_id == transport_id
+    }
+
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        self.matches_target(&other.serial, other.transport_id)
+    }
+
     pub(super) fn same_identity(&self, other: &Self) -> bool {
         self.serial == other.serial
             && self.transport_id == other.transport_id
@@ -447,6 +460,331 @@ pub(super) fn refresh_binding(binding: &DeviceBinding) -> BindingCheck {
 
     binding.set_valid();
     BindingCheck::Valid(Box::new(tracker))
+}
+
+pub(super) async fn run_android_shell(
+    binding: DeviceBinding,
+    rows: u16,
+    columns: u16,
+    mut activation: watch::Receiver<bool>,
+    control_tx: watch::Sender<Option<InteractiveShellControl>>,
+    output: Arc<OutputBuffer>,
+    mut cancel: watch::Receiver<bool>,
+) -> ExecutionOutcome {
+    use shell::interactive::InteractiveShellWorker;
+
+    while !*activation.borrow() {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                let _ = changed;
+                return ExecutionOutcome::Cancelled;
+            }
+            changed = activation.changed() => {
+                if changed.is_err() {
+                    return ExecutionOutcome::OutputDeliveryFailed;
+                }
+            }
+        }
+    }
+    if *cancel.borrow() {
+        return ExecutionOutcome::Cancelled;
+    }
+    let mut server_watch = binding.server.subscribe();
+    let mut tracker_watch = binding.tracker.subscribe();
+    let mut output_closed = output.closed.subscribe();
+    let admission = match binding.server.admit().await {
+        Ok(admission) => admission,
+        Err(_) => return ExecutionOutcome::ServerAdmissionFailed,
+    };
+    if !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+        drop(admission);
+        return binding_outcome(&binding);
+    }
+    let endpoint = match crate::adb::server::resolve_endpoint() {
+        Ok(endpoint) => endpoint,
+        Err(_) => {
+            drop(admission);
+            return ExecutionOutcome::ConnectionFailed;
+        }
+    };
+    if binding
+        .server
+        .correlation_context()
+        .is_none_or(|context| context.endpoint != endpoint.display())
+    {
+        drop(admission);
+        return ExecutionOutcome::ServerUnavailable;
+    }
+
+    let (setup_cancel_tx, setup_cancel_rx) = watch::channel(false);
+    let setup = InteractiveShellWorker::connect(
+        &endpoint,
+        binding.transport_id,
+        rows,
+        columns,
+        setup_cancel_rx,
+    );
+    tokio::pin!(setup);
+    let worker = loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                let _ = changed;
+                setup_cancel_tx.send_replace(true);
+                drop(admission);
+                return ExecutionOutcome::Cancelled;
+            }
+            changed = output_closed.changed() => {
+                let _ = changed;
+                setup_cancel_tx.send_replace(true);
+                drop(admission);
+                return ExecutionOutcome::OutputDeliveryFailed;
+            }
+            changed = tracker_watch.changed() => {
+                if changed.is_err() {
+                    setup_cancel_tx.send_replace(true);
+                    drop(admission);
+                    return ExecutionOutcome::TrackerUnavailable;
+                }
+                if !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+                    setup_cancel_tx.send_replace(true);
+                    drop(admission);
+                    return binding_outcome(&binding);
+                }
+            }
+            changed = server_watch.changed() => {
+                if changed.is_err() {
+                    setup_cancel_tx.send_replace(true);
+                    drop(admission);
+                    return ExecutionOutcome::ServerUnavailable;
+                }
+                if !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+                    setup_cancel_tx.send_replace(true);
+                    drop(admission);
+                    return binding_outcome(&binding);
+                }
+            }
+            result = &mut setup => {
+                match result {
+                    Ok(worker) => break worker,
+                    Err(error) => {
+                        drop(admission);
+                        return interactive_error_outcome(error);
+                    }
+                }
+            }
+        }
+    };
+    drop(admission);
+    run_connected_android_shell(
+        worker,
+        control_tx,
+        AndroidShellRunContext {
+            binding,
+            output,
+            cancel,
+            server_watch,
+            tracker_watch,
+            output_closed,
+        },
+    )
+    .await
+}
+
+async fn run_connected_android_shell(
+    mut worker: shell::interactive::InteractiveShellWorker,
+    control_tx: watch::Sender<Option<InteractiveShellControl>>,
+    context: AndroidShellRunContext,
+) -> ExecutionOutcome {
+    use shell::interactive::InteractiveShellEnd;
+
+    let AndroidShellRunContext {
+        binding,
+        output,
+        mut cancel,
+        mut server_watch,
+        mut tracker_watch,
+        mut output_closed,
+    } = context;
+
+    if !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+        worker.cancel();
+        let _ = worker.wait().await;
+        return binding_outcome(&binding);
+    }
+    control_tx.send_replace(Some(worker.control()));
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                let _ = changed;
+                return settle_android_shell_worker(&mut worker, ExecutionOutcome::Cancelled).await;
+            }
+            changed = output_closed.changed() => {
+                let _ = changed;
+                return settle_android_shell_worker(
+                    &mut worker,
+                    ExecutionOutcome::OutputDeliveryFailed,
+                )
+                .await;
+            }
+            changed = tracker_watch.changed() => {
+                if changed.is_err() || !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+                    let outcome = binding_outcome(&binding);
+                    return settle_android_shell_worker(&mut worker, outcome).await;
+                }
+            }
+            changed = server_watch.changed() => {
+                if changed.is_err() {
+                    return settle_android_shell_worker(
+                        &mut worker,
+                        ExecutionOutcome::ServerUnavailable,
+                    )
+                    .await;
+                }
+                if !matches!(refresh_binding(&binding), BindingCheck::Valid(_)) {
+                    let outcome = binding_outcome(&binding);
+                    return settle_android_shell_worker(&mut worker, outcome).await;
+                }
+            }
+            event = worker.recv() => {
+                match event {
+                    Some(shell::interactive::InteractiveShellOutput::Stdout(bytes)
+                        | shell::interactive::InteractiveShellOutput::Stderr(bytes)) => {
+                        let mut offset = 0;
+                        while offset < bytes.len() {
+                            let end = (offset + super::MAX_OUTPUT_CHUNK).min(bytes.len());
+                            let chunk = bytes[offset..end].to_vec();
+                            if let Err(outcome) = push_android_shell_chunk(
+                                output.clone(),
+                                chunk,
+                                &binding,
+                                &mut server_watch,
+                                &mut tracker_watch,
+                                &mut cancel,
+                                &mut output_closed,
+                            )
+                            .await
+                            {
+                                return settle_android_shell_worker(&mut worker, outcome).await;
+                            }
+                            offset = end;
+                        }
+                    }
+                    None => {
+                        return match worker.wait().await {
+                            InteractiveShellEnd::RemoteExit(code) => ExecutionOutcome::RemoteExitCode(code),
+                            InteractiveShellEnd::Cancelled => ExecutionOutcome::Cancelled,
+                            InteractiveShellEnd::Failed(error) => interactive_error_outcome(error),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct AndroidShellRunContext {
+    binding: DeviceBinding,
+    output: Arc<OutputBuffer>,
+    cancel: watch::Receiver<bool>,
+    server_watch: watch::Receiver<ServerSnapshot>,
+    tracker_watch: watch::Receiver<TrackerSnapshot>,
+    output_closed: watch::Receiver<bool>,
+}
+
+async fn settle_android_shell_worker(
+    worker: &mut shell::interactive::InteractiveShellWorker,
+    fallback: ExecutionOutcome,
+) -> ExecutionOutcome {
+    worker.cancel();
+    match worker.wait().await {
+        shell::interactive::InteractiveShellEnd::RemoteExit(code) => {
+            ExecutionOutcome::RemoteExitCode(code)
+        }
+        shell::interactive::InteractiveShellEnd::Cancelled => fallback,
+        shell::interactive::InteractiveShellEnd::Failed(error) => interactive_error_outcome(error),
+    }
+}
+
+async fn push_android_shell_chunk(
+    output: Arc<OutputBuffer>,
+    bytes: Vec<u8>,
+    binding: &DeviceBinding,
+    server_watch: &mut watch::Receiver<ServerSnapshot>,
+    tracker_watch: &mut watch::Receiver<TrackerSnapshot>,
+    cancel: &mut watch::Receiver<bool>,
+    output_closed: &mut watch::Receiver<bool>,
+) -> Result<(), ExecutionOutcome> {
+    let push = output.push(bytes, OutputChannel::Terminal, cancel.clone());
+    tokio::pin!(push);
+    loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                let _ = changed;
+                return Err(ExecutionOutcome::Cancelled);
+            }
+            changed = output_closed.changed() => {
+                let _ = changed;
+                return Err(ExecutionOutcome::OutputDeliveryFailed);
+            }
+            changed = tracker_watch.changed() => {
+                if changed.is_err() || !matches!(refresh_binding(binding), BindingCheck::Valid(_)) {
+                    return Err(binding_outcome(binding));
+                }
+            }
+            changed = server_watch.changed() => {
+                if changed.is_err() {
+                    return Err(ExecutionOutcome::ServerUnavailable);
+                }
+                if !matches!(refresh_binding(binding), BindingCheck::Valid(_)) {
+                    return Err(binding_outcome(binding));
+                }
+            }
+            result = &mut push => {
+                return result.map_err(|_| ExecutionOutcome::OutputDeliveryFailed);
+            }
+        }
+    }
+}
+
+fn binding_outcome(binding: &DeviceBinding) -> ExecutionOutcome {
+    match *binding.status.borrow() {
+        DeviceBindingStatus::Invalidated(_) => ExecutionOutcome::TargetInvalidated,
+        DeviceBindingStatus::TemporarilyUnavailable(_) => {
+            ExecutionOutcome::TargetTemporarilyUnavailable
+        }
+        DeviceBindingStatus::Valid => ExecutionOutcome::TrackerUnavailable,
+    }
+}
+
+fn interactive_error_outcome(error: shell::interactive::InteractiveShellError) -> ExecutionOutcome {
+    use shell::interactive::InteractiveShellError as Error;
+    match error {
+        Error::UnsupportedShellV2 => ExecutionOutcome::UnsupportedCapability,
+        Error::CapabilityNegotiationFailed => ExecutionOutcome::CapabilityFailed,
+        Error::TimedOut => ExecutionOutcome::TimedOut,
+        Error::UnexpectedEof => ExecutionOutcome::MissingExitStatus,
+        Error::MalformedFrame { .. } | Error::FrameTooLarge { .. } => {
+            ExecutionOutcome::ProtocolFailed
+        }
+        Error::ServiceNegotiationFailed | Error::ConnectionFailed | Error::TransportFailure => {
+            ExecutionOutcome::ConnectionFailed
+        }
+        Error::CancelledDuringSetup => ExecutionOutcome::Cancelled,
+        Error::InvalidTransportId
+        | Error::InvalidDimensions
+        | Error::EmptyInput
+        | Error::InputTooLarge
+        | Error::InputQueueFull
+        | Error::InputQueueClosed
+        | Error::InputSequenceExhausted
+        | Error::OutputReceiverClosed
+        | Error::WorkerFailed => ExecutionOutcome::Failed,
+    }
 }
 
 fn invalidate(binding: &DeviceBinding, reason: DeviceInvalidationReason) -> BindingCheck {
@@ -1370,6 +1708,39 @@ mod tests {
         port_mapping::{MappingEndpoint, MappingOperationOutcome, PortMapping},
         runtime::tests::manager_with_unavailable_custom_runtime,
     };
+    use crate::terminal::OutputStream;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::time::timeout;
+
+    fn output_fixture() -> (Arc<OutputBuffer>, OutputStream) {
+        let (delivery_tx, delivery_rx) = watch::channel(super::super::DeliveryOutcome::Pending);
+        let output = OutputBuffer::new(delivery_tx);
+        let stream = OutputStream {
+            buffer: output.clone(),
+            closed: output.closed.subscribe(),
+            delivery: delivery_rx,
+            terminal: false,
+        };
+        (output, stream)
+    }
+
+    async fn read_shell_frame<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).await.unwrap();
+        let size = u32::from_le_bytes(header[1..5].try_into().unwrap()) as usize;
+        let mut frame = header.to_vec();
+        frame.resize(5 + size, 0);
+        stream.read_exact(&mut frame[5..]).await.unwrap();
+        frame
+    }
+
+    fn shell_frame(packet_id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![packet_id];
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
 
     #[test]
     fn mapping_invalidation_is_limited_to_settled_changes_or_uncertainty() {
@@ -1474,6 +1845,330 @@ mod tests {
             .await
             .unwrap();
         (session, tracker)
+    }
+
+    #[tokio::test]
+    async fn interactive_android_worker_uses_acknowledged_output_and_propagates_remote_status() {
+        use shell::interactive::InteractiveShellWorker;
+
+        let server = fixture_server();
+        let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+        let binding = create_execution_binding(
+            "serial-a",
+            server.clone(),
+            tracker.clone(),
+            ConnectivityOperationGate::default(),
+        )
+        .await
+        .unwrap();
+        let (client, mut peer) = duplex(64 * 1024);
+        let worker = InteractiveShellWorker::start(client);
+        let (control_tx, mut control_rx) = watch::channel(None);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (output, mut stream) = output_fixture();
+        let task_output = output.clone();
+        let task = tokio::spawn(async move {
+            let outcome = run_connected_android_shell(
+                worker,
+                control_tx,
+                AndroidShellRunContext {
+                    binding,
+                    output: task_output.clone(),
+                    cancel: cancel_rx,
+                    server_watch: server.subscribe(),
+                    tracker_watch: tracker.subscribe(),
+                    output_closed: task_output.closed.subscribe(),
+                },
+            )
+            .await;
+            task_output.close_after_worker().await;
+            outcome
+        });
+
+        timeout(super::super::ANDROID_SHELL_CONTROL_TIMEOUT, async {
+            while control_rx.borrow().is_none() {
+                control_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        control_rx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .stdin(&[0, 0xff, 3])
+            .unwrap();
+        assert_eq!(
+            read_shell_frame(&mut peer).await,
+            shell_frame(0, &[0, 0xff, 3])
+        );
+        peer.write_all(&shell_frame(1, b"raw\0bytes"))
+            .await
+            .unwrap();
+        let output = stream.next().await.unwrap();
+        assert_eq!(
+            output.channel(),
+            Some(super::super::OutputChannel::Terminal)
+        );
+        assert_eq!(output.bytes(), b"raw\0bytes");
+        output.ack();
+        peer.write_all(&shell_frame(3, &[7])).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            ExecutionOutcome::RemoteExitCode(7)
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            stream.finish().await,
+            super::super::DeliveryOutcome::Completed
+        );
+        cancel_tx.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn interactive_android_worker_cancels_on_binding_invalidation() {
+        use shell::interactive::InteractiveShellWorker;
+
+        let server = fixture_server();
+        let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+        let binding = create_execution_binding(
+            "serial-a",
+            server.clone(),
+            tracker.clone(),
+            ConnectivityOperationGate::default(),
+        )
+        .await
+        .unwrap();
+        let (client, mut peer) = duplex(64 * 1024);
+        let worker = InteractiveShellWorker::start(client);
+        let (control_tx, _) = watch::channel(None);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (output, _stream) = output_fixture();
+        let task_output = output.clone();
+        let task_tracker = tracker.clone();
+        let task = tokio::spawn(async move {
+            let outcome = run_connected_android_shell(
+                worker,
+                control_tx,
+                AndroidShellRunContext {
+                    binding,
+                    output: task_output.clone(),
+                    cancel: cancel_rx,
+                    server_watch: server.subscribe(),
+                    tracker_watch: task_tracker.subscribe(),
+                    output_closed: task_output.closed.subscribe(),
+                },
+            )
+            .await;
+            task_output.close_after_worker().await;
+            outcome
+        });
+        tracker.set_test_snapshot(TrackerSnapshot {
+            status: TrackerStatus::Running,
+            initialized: true,
+            devices: vec![],
+            ..TrackerSnapshot::default()
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            ExecutionOutcome::TargetInvalidated
+        );
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(1), peer.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        cancel_tx.send_replace(true);
+    }
+
+    #[tokio::test]
+    async fn interactive_android_worker_observes_server_stop_and_restart() {
+        use shell::interactive::InteractiveShellWorker;
+
+        for (server_change, expected) in [
+            (0, ExecutionOutcome::TargetTemporarilyUnavailable),
+            (1, ExecutionOutcome::TargetInvalidated),
+            (2, ExecutionOutcome::TargetInvalidated),
+        ] {
+            let server = fixture_server();
+            let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+            let binding = create_execution_binding(
+                "serial-a",
+                server.clone(),
+                tracker.clone(),
+                ConnectivityOperationGate::default(),
+            )
+            .await
+            .unwrap();
+            let (client, mut peer) = duplex(64 * 1024);
+            let worker = InteractiveShellWorker::start(client);
+            let (control_tx, mut control_rx) = watch::channel(None);
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let (output, _stream) = output_fixture();
+            let task_output = output.clone();
+            let task_server = server.clone();
+            let task_tracker = tracker.clone();
+            let task = tokio::spawn(async move {
+                let outcome = run_connected_android_shell(
+                    worker,
+                    control_tx,
+                    AndroidShellRunContext {
+                        binding,
+                        output: task_output.clone(),
+                        cancel: cancel_rx,
+                        server_watch: task_server.subscribe(),
+                        tracker_watch: task_tracker.subscribe(),
+                        output_closed: task_output.closed.subscribe(),
+                    },
+                )
+                .await;
+                task_output.close_after_worker().await;
+                outcome
+            });
+            timeout(super::super::ANDROID_SHELL_CONTROL_TIMEOUT, async {
+                while control_rx.borrow().is_none() {
+                    control_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+
+            match server_change {
+                0 => server.mark_test_incompatible(),
+                1 => server.mark_test_stopping(),
+                _ => {
+                    server.mark_test_stopping();
+                    server.mark_test_running();
+                }
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                expected
+            );
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(1), peer.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn android_shell_setup_gate_settles_when_server_stops_before_activation() {
+        let server = fixture_server();
+        let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+        let binding = create_execution_binding(
+            "serial-a",
+            server.clone(),
+            tracker,
+            ConnectivityOperationGate::default(),
+        )
+        .await
+        .unwrap();
+        let (activation_tx, activation_rx) = watch::channel(false);
+        let (control_tx, _) = watch::channel(None);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (output, _stream) = output_fixture();
+        let task_output = output.clone();
+        let task = tokio::spawn(async move {
+            let outcome = run_android_shell(
+                binding,
+                24,
+                80,
+                activation_rx,
+                control_tx,
+                task_output.clone(),
+                cancel_rx,
+            )
+            .await;
+            task_output.close_after_worker().await;
+            outcome
+        });
+
+        server.mark_test_stopping();
+        activation_tx.send_replace(true);
+        assert_eq!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            ExecutionOutcome::ServerAdmissionFailed
+        );
+    }
+
+    #[tokio::test]
+    async fn android_shell_session_rejects_a_stale_transport_id_before_connecting() {
+        let manager = TerminalManager::new();
+        let server = fixture_server();
+        let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+        assert!(matches!(
+            manager
+                .create_android_shell_session("serial-a", 8, 24, 80, server, tracker,)
+                .await,
+            Err(TerminalError::DeviceBinding(
+                DeviceBindingError::InvalidTarget
+            ))
+        ));
+        assert!(manager.metadata_snapshot().await.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_android_shell_creation_admits_only_one_exact_transport() {
+        let manager = TerminalManager::new();
+        let server = fixture_server();
+        let tracker = fixture_tracker(vec![fixture_device("serial-a", Some(7), "device")]);
+        let target = || super::super::AndroidShellSessionTarget {
+            serial: "serial-a".into(),
+            transport_id: 7,
+            rows: 24,
+            columns: 80,
+        };
+        let (_activation_a, activation_a) = watch::channel(false);
+        let (_activation_b, activation_b) = watch::channel(false);
+        let (first, second) = tokio::join!(
+            manager.create_android_shell_session_with_activation(
+                target(),
+                server.clone(),
+                tracker.clone(),
+                activation_a,
+            ),
+            manager.create_android_shell_session_with_activation(
+                target(),
+                server,
+                tracker,
+                activation_b,
+            ),
+        );
+        let (created, rejected) = match (first, second) {
+            (Ok(created), Err(error)) | (Err(error), Ok(created)) => (created, error),
+            (Ok(_), Ok(_)) => panic!("duplicate exact-transport sessions were both admitted"),
+            (Err(first), Err(_)) => panic!("both session requests failed: {first:?}"),
+        };
+        assert_eq!(rejected, TerminalError::InteractiveAndroidShellAlreadyOpen);
+        let (session, execution, output) = created;
+        drop(output);
+        manager.cancel_execution(session, execution).await.unwrap();
+        let settled = manager
+            .wait_execution_cleanup(session, execution)
+            .await
+            .unwrap();
+        assert_eq!(settled.outcome, Some(ExecutionOutcome::Cancelled));
+        manager.shutdown().await;
     }
 
     #[tokio::test]

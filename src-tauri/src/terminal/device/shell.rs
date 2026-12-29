@@ -24,7 +24,7 @@ use crate::terminal::{DeliveryFailure, OutputBuffer, OutputChannel};
 
 const MAX_FEATURE_RESPONSE: usize = 16 * 1024;
 // AOSP's current shell service MAX_PAYLOAD; payloads are still consumed in 16 KiB pieces.
-const MAX_SHELL_FRAME: u32 = 1024 * 1024;
+pub(super) const MAX_SHELL_FRAME: u32 = 1024 * 1024;
 const MAX_BOUNDED_OUTPUT: usize = 256 * 1024;
 const BOUNDED_DEADLINE: Duration = Duration::from_secs(30);
 const SETUP_DEADLINE: Duration = Duration::from_secs(8);
@@ -36,7 +36,80 @@ const POST_EXIT_DRAIN_GRACE: Duration = if cfg!(test) {
 } else {
     Duration::from_millis(250)
 };
-const MAX_EMPTY_FRAMES: usize = 1024;
+pub(super) const MAX_EMPTY_FRAMES: usize = 1024;
+
+// DS2 remains an isolated qualification probe. It is compiled only with tests and
+// is not reachable from TerminalManager or production IPC.
+#[cfg(test)]
+#[path = "shell_pty_probe.rs"]
+mod pty_probe;
+
+// DS3a prepares this isolated worker; a later lifecycle milestone will call it.
+#[allow(dead_code)]
+pub(crate) mod interactive;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellPacketKind {
+    Stdout,
+    Stderr,
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ShellFrameHeader {
+    pub packet_id: u8,
+    pub payload_len: u32,
+    pub kind: ShellPacketKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellFrameError {
+    TooLarge {
+        packet_id: u8,
+        declared_length: u32,
+    },
+    Malformed {
+        packet_id: u8,
+        declared_length: u32,
+        reason: &'static str,
+    },
+}
+
+pub(super) fn parse_shell_frame_header(
+    packet_id: u8,
+    declared_length: u32,
+) -> Result<ShellFrameHeader, ShellFrameError> {
+    if declared_length > MAX_SHELL_FRAME {
+        return Err(ShellFrameError::TooLarge {
+            packet_id,
+            declared_length,
+        });
+    }
+    let kind = match packet_id {
+        1 => ShellPacketKind::Stdout,
+        2 => ShellPacketKind::Stderr,
+        3 if declared_length == 1 => ShellPacketKind::Exit,
+        3 => {
+            return Err(ShellFrameError::Malformed {
+                packet_id,
+                declared_length,
+                reason: "exit packet payload must contain exactly one byte",
+            });
+        }
+        _ => {
+            return Err(ShellFrameError::Malformed {
+                packet_id,
+                declared_length,
+                reason: "packet ID is not valid in device-to-host direction",
+            });
+        }
+    };
+    Ok(ShellFrameHeader {
+        packet_id,
+        payload_len: declared_length,
+        kind,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellFailure {
@@ -301,13 +374,11 @@ where
         header_read
             .expect("checked timeout")
             .map_err(|_| ShellFailure::ProtocolFailed)?;
-        let packet = first[0];
-        let length = u32::from_le_bytes(tail);
-        if length > MAX_SHELL_FRAME {
-            return Err(ShellFailure::ProtocolFailed);
-        }
-        match packet {
-            1 | 2 => {
+        let header = parse_shell_frame_header(first[0], u32::from_le_bytes(tail))
+            .map_err(|_| ShellFailure::ProtocolFailed)?;
+        let length = header.payload_len;
+        match header.kind {
+            ShellPacketKind::Stdout | ShellPacketKind::Stderr => {
                 if length == 0 {
                     empty_frames += 1;
                     if empty_frames > MAX_EMPTY_FRAMES {
@@ -324,7 +395,7 @@ where
                         return Err(ShellFailure::OutputLimitExceeded);
                     }
                 }
-                let channel = if packet == 1 {
+                let channel = if header.kind == ShellPacketKind::Stdout {
                     OutputChannel::Stdout
                 } else {
                     OutputChannel::Stderr
@@ -352,10 +423,7 @@ where
                     remaining -= count;
                 }
             }
-            3 => {
-                if length != 1 {
-                    return Err(ShellFailure::ProtocolFailed);
-                }
+            ShellPacketKind::Exit => {
                 let mut code = [0u8; 1];
                 timeout(FRAME_DEADLINE, reader.read_exact(&mut code))
                     .await
@@ -363,8 +431,6 @@ where
                     .map_err(|_| ShellFailure::ProtocolFailed)?;
                 exit_code = Some(code[0]);
             }
-            // STDIN, CLOSE_STDIN and WINDOW_SIZE are invalid from the remote peer in raw mode.
-            _ => return Err(ShellFailure::ProtocolFailed),
         }
     }
 }

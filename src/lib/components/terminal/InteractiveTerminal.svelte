@@ -3,9 +3,11 @@
 	import type { TerminalSessionSnapshot } from '#lib/types/terminal.types.ts';
 	import { terminalState } from '#lib/state/terminal.state.svelte.ts';
 	import { registerInteractiveRenderer } from '#lib/state/terminalInteractiveRegistry.ts';
+	import CommandEntry from '#lib/components/terminal/CommandEntry.svelte';
 	import {
 		clampTerminalSize,
 		encodeInteractiveBinary,
+		encodeInteractiveLine,
 		encodeInteractiveText,
 		InteractiveInputQueue
 	} from '#lib/state/terminalInteractive.policy.ts';
@@ -19,6 +21,10 @@
 	let { session, visible, panelVisible }: Props = $props();
 	let host = $state<HTMLDivElement | null>(null);
 	let notice = $state<string | null>(null);
+	let lineValue = $state('');
+	let lineError = $state<string | null>(null);
+	let inputQueueReady = $state(false);
+	let lineSubmissionActive = $state(false);
 	let terminalInstance: import('@xterm/xterm').Terminal | null = null;
 	let fitAddon: import('@xterm/addon-fit').FitAddon | null = null;
 	let inputQueue: InteractiveInputQueue | null = null;
@@ -31,6 +37,15 @@
 
 	const execution = $derived(session.latestExecution);
 	const running = $derived(execution?.cleanup === 'running');
+	const canSendLine = $derived(
+		visible &&
+			terminalState.available &&
+			terminalState.selectedSession?.id === session.id &&
+			running &&
+			inputQueueReady &&
+			session.deviceBinding?.status.state !== 'invalidated' &&
+			session.deviceBinding?.status.state !== 'temporarilyUnavailable'
+	);
 
 	function themeFor(element: HTMLElement) {
 		const style = getComputedStyle(element);
@@ -85,6 +100,35 @@
 		acceptInput(bytes);
 	}
 
+	function submitLine(): boolean {
+		if (lineSubmissionActive || !canSendLine || !execution || !inputQueue) return false;
+		const submittedExecutionId = execution.id;
+		if (
+			terminalState.selectedSession?.id !== session.id ||
+			session.latestExecution?.id !== submittedExecutionId ||
+			session.latestExecution.cleanup !== 'running'
+		)
+			return false;
+		const bytes = encodeInteractiveLine(lineValue);
+		if (!bytes) {
+			lineError = 'Enter one line without control characters; the 64 KiB limit includes Enter.';
+			return false;
+		}
+		lineSubmissionActive = true;
+		try {
+			if (!inputQueue.enqueue(bytes)) {
+				lineError =
+					'The line was not accepted into the local input queue. Review input status before retrying.';
+				return false;
+			}
+			lineValue = '';
+			lineError = null;
+			return true;
+		} finally {
+			lineSubmissionActive = false;
+		}
+	}
+
 	onMount(() => {
 		let unregister: (() => void) | null = null;
 		let observer: MutationObserver | null = null;
@@ -127,7 +171,8 @@
 					}
 				);
 				const executionId = execution?.id;
-				if (!executionId) throw new Error('The local shell execution identity is missing.');
+				if (!executionId) throw new Error('The interactive shell execution identity is missing.');
+				inputQueueReady = true;
 				unregister = registerInteractiveRenderer(session.id, {
 					write(bytes) {
 						if (disposed) return Promise.reject(new Error('Renderer disposed.'));
@@ -177,6 +222,7 @@
 			window.removeEventListener('resize', scheduleResize);
 			observer?.disconnect();
 			inputQueue?.close();
+			inputQueueReady = false;
 			unregister?.();
 			for (const settle of pendingWrites) settle(new Error('Renderer disposed.'));
 			for (const disposable of disposables) disposable.dispose();
@@ -196,15 +242,44 @@
 			inputQueue?.close();
 		}
 	});
+	$effect(() => {
+		if (!visible) {
+			lineValue = '';
+			lineError = null;
+		}
+	});
 	const lifecycleNotice = $derived.by(() => {
+		if (session.deviceBinding?.status.state === 'invalidated')
+			return 'The selected device transport was invalidated. This shell will not reconnect or select another transport.';
+		if (session.deviceBinding?.status.state === 'temporarilyUnavailable')
+			return 'The selected device transport is temporarily unavailable. This shell will not reconnect automatically.';
 		if (execution?.cleanup === 'unresolved')
 			return 'The backend could not confirm native process cleanup.';
 		if (execution?.delivery.state === 'failed')
 			return `Terminal output delivery failed (${execution.delivery.reason}).`;
-		if (execution?.outcome === 'cancelled') return 'The shell was cancelled.';
+		if (execution?.outcome === 'cancelled') return 'The shell was cancelled locally.';
+		if (execution?.outcome === 'unsupportedCapability')
+			return 'This device does not support the required interactive shell-v2 service.';
+		if (execution?.outcome === 'invalidated' || execution?.outcome === 'targetInvalidated')
+			return 'The device connection or selected transport was invalidated. This shell will not reconnect automatically.';
+		if (
+			execution?.outcome === 'temporarilyUnavailable' ||
+			execution?.outcome === 'targetTemporarilyUnavailable'
+		)
+			return 'The device is temporarily unavailable. This shell will not reconnect automatically.';
+		if (execution?.outcome === 'connectionFailed' || execution?.outcome === 'protocolFailed')
+			return 'Android shell transport failed.';
 		if (execution?.outcome === 'failed') return 'The shell ended with an execution failure.';
-		if (execution?.cleanup === 'completed')
-			return 'The shell exited. Its final screen remains until this session is closed.';
+		if (execution?.cleanup === 'completed') {
+			if (
+				session.kind === 'interactiveAndroidShell' &&
+				typeof execution.outcome === 'object' &&
+				execution.outcome !== null &&
+				'remoteExitCode' in execution.outcome
+			)
+				return `Android shell exited with code ${execution.outcome.remoteExitCode}. Its final screen remains until this session is closed.`;
+			return `The ${session.kind === 'interactiveAndroidShell' ? 'Android shell' : 'system shell'} exited. Its final screen remains until this session is closed.`;
+		}
 		return null;
 	});
 </script>
@@ -219,8 +294,29 @@
 	<div
 		bind:this={host}
 		class="interactive-terminal-host min-h-0 flex-1 overflow-hidden bg-surface-50-950 px-2 py-1 font-mono"
-		aria-label="Local interactive shell"
+		aria-label={session.kind === 'interactiveAndroidShell'
+			? 'Interactive Android shell'
+			: 'Local interactive shell'}
 	></div>
+	<div class="shrink-0 border-t border-surface-200-800 p-1.5">
+		{#if lineError}<div class="pb-1 text-xs text-warning-700-300" role="status">
+				{lineError}
+			</div>{/if}
+		<CommandEntry
+			value={lineValue}
+			prefix="›"
+			ariaLabel={`Command to send to ${session.kind === 'interactiveAndroidShell' ? 'Android shell' : 'system shell'}`}
+			placeholder="Enter one command; use the terminal above for interactive input"
+			actionLabel="Send line"
+			disabled={!canSendLine || lineSubmissionActive}
+			keepFocusOnSubmit
+			onValueChange={(value: string) => {
+				lineValue = value;
+				lineError = null;
+			}}
+			onSubmit={submitLine}
+		/>
+	</div>
 </div>
 
 <style>

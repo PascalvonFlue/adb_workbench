@@ -64,12 +64,20 @@ const FORCED_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 const MAX_COMMAND_BYTES: usize = 128;
 const MAX_EXECUTION_OUTPUT: usize = 256 * 1024;
 const OUTPUT_LINE_CAPACITY: usize = MAX_OUTPUT_CHUNK;
+const ANDROID_SHELL_CONTROL_TIMEOUT: Duration = Duration::from_secs(9);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExecutionId(u64);
+
+pub(crate) struct AndroidShellSessionTarget {
+    pub(crate) serial: String,
+    pub(crate) transport_id: u32,
+    pub(crate) rows: u16,
+    pub(crate) columns: u16,
+}
 
 macro_rules! decimal_id_serde {
     ($id:ty) => {
@@ -117,6 +125,7 @@ pub enum SessionKind {
     GlobalAdbConsole,
     DeviceAdbConsole,
     LocalInteractiveShell,
+    InteractiveAndroidShell,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +500,10 @@ pub enum TerminalError {
     InputClosed,
     #[error("Local shell terminal dimensions are outside the supported range")]
     InvalidTerminalSize,
+    #[error("Interactive Android shell setup or transport failed")]
+    InteractiveShellUnavailable,
+    #[error("An interactive Android shell is already open for this exact device transport")]
+    InteractiveAndroidShellAlreadyOpen,
     #[error("The session cleanup did not complete before the deadline")]
     CleanupUnresolved,
     #[error("The synthetic output chunk exceeds 16 KiB")]
@@ -503,6 +516,18 @@ pub enum TerminalError {
     WrongSessionScope,
     #[error(transparent)]
     DeviceBinding(#[from] device::DeviceBindingError),
+}
+
+fn map_android_shell_input_error(error: device::InteractiveShellError) -> TerminalError {
+    use device::InteractiveShellError as Error;
+    match error {
+        Error::EmptyInput => TerminalError::EmptyInput,
+        Error::InputTooLarge => TerminalError::InputTooLarge,
+        Error::InputQueueFull => TerminalError::InputBackpressure,
+        Error::InvalidDimensions => TerminalError::InvalidTerminalSize,
+        Error::InputQueueClosed | Error::InputSequenceExhausted => TerminalError::InputClosed,
+        _ => TerminalError::InteractiveShellUnavailable,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -863,6 +888,7 @@ struct ExecutionRecord {
     output: Arc<OutputBuffer>,
     delivery: watch::Receiver<DeliveryOutcome>,
     local_control: Option<Arc<local::LocalShellControl>>,
+    android_shell_control: Option<watch::Receiver<Option<device::InteractiveShellControl>>>,
     mapping_control: Option<MappingSubmissionControl>,
 }
 
@@ -901,6 +927,13 @@ enum ExecutionWork {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     LocalShell(Arc<local::LocalShellControl>),
+    AndroidShell {
+        binding: device::DeviceBinding,
+        rows: u16,
+        columns: u16,
+        activation: watch::Receiver<bool>,
+        control: watch::Sender<Option<device::InteractiveShellControl>>,
+    },
     #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
     LocalShellFixture(
         Arc<local::LocalShellControl>,
@@ -1055,6 +1088,233 @@ impl TerminalManager {
     pub async fn create_session(&self) -> Result<SessionId, TerminalError> {
         self.create_session_kind(SessionKind::GlobalAdbConsole)
             .await
+    }
+
+    /// Explicitly creates one exact-device interactive Android shell session.
+    /// This backend lifecycle entry point is not currently exposed through IPC.
+    pub async fn create_android_shell_session(
+        &self,
+        serial: &str,
+        transport_id: u32,
+        rows: u16,
+        columns: u16,
+        server: Arc<ServerSupervisor>,
+        tracker: Arc<TrackerSupervisor>,
+    ) -> Result<(SessionId, ExecutionId, OutputStream), TerminalError> {
+        let (_, activation) = watch::channel(true);
+        self.create_android_shell_session_with_activation(
+            AndroidShellSessionTarget {
+                serial: serial.to_owned(),
+                transport_id,
+                rows,
+                columns,
+            },
+            server,
+            tracker,
+            activation,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_android_shell_session_with_activation(
+        &self,
+        target: AndroidShellSessionTarget,
+        server: Arc<ServerSupervisor>,
+        tracker: Arc<TrackerSupervisor>,
+        activation: watch::Receiver<bool>,
+    ) -> Result<(SessionId, ExecutionId, OutputStream), TerminalError> {
+        let AndroidShellSessionTarget {
+            serial,
+            transport_id,
+            rows,
+            columns,
+        } = target;
+        if !(1..=200).contains(&rows) || !(1..=240).contains(&columns) {
+            return Err(TerminalError::InvalidTerminalSize);
+        }
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(TerminalError::ShuttingDown);
+        }
+        {
+            let state = self.state.lock().await;
+            if state.shutting_down || !self.accepting.load(Ordering::Acquire) {
+                return Err(TerminalError::ShuttingDown);
+            }
+            if state.sessions.values().any(|session| {
+                session.kind == SessionKind::InteractiveAndroidShell
+                    && session
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.matches_target(&serial, transport_id))
+            }) {
+                return Err(TerminalError::InteractiveAndroidShellAlreadyOpen);
+            }
+            if state.sessions.len() >= MAX_SESSIONS {
+                return Err(TerminalError::SessionLimit);
+            }
+        }
+        let binding = device::create_execution_binding(
+            &serial,
+            server,
+            tracker,
+            self.connectivity_gate.clone(),
+        )
+        .await?;
+        if binding.transport_id() != transport_id {
+            return Err(device::DeviceBindingError::InvalidTarget.into());
+        }
+        let id = self
+            .create_android_shell_session_record(binding.clone())
+            .await?;
+        let (control, _) = watch::channel(None);
+        match self
+            .start_work(
+                id,
+                ExecutionWork::AndroidShell {
+                    binding,
+                    rows,
+                    columns,
+                    activation,
+                    control,
+                },
+            )
+            .await
+        {
+            Ok((execution, output)) => Ok((id, execution, output)),
+            Err(error) => {
+                let mut state = self.state.lock().await;
+                state.sessions.remove(&id);
+                self.note_metadata_changed();
+                Err(error)
+            }
+        }
+    }
+
+    async fn create_android_shell_session_record(
+        &self,
+        binding: device::DeviceBinding,
+    ) -> Result<SessionId, TerminalError> {
+        let mut state = self.state.lock().await;
+        let _gate = self
+            .admission_gate
+            .lock()
+            .expect("terminal admission gate poisoned");
+        if state.shutting_down || !self.accepting.load(Ordering::Acquire) {
+            return Err(TerminalError::ShuttingDown);
+        }
+        if state.sessions.values().any(|session| {
+            session.kind == SessionKind::InteractiveAndroidShell
+                && session
+                    .binding
+                    .as_ref()
+                    .is_some_and(|current| current.same_target(&binding))
+        }) {
+            return Err(TerminalError::InteractiveAndroidShellAlreadyOpen);
+        }
+        if state.sessions.len() >= MAX_SESSIONS {
+            return Err(TerminalError::SessionLimit);
+        }
+        let id = SessionId(state.next_session);
+        state.next_session = state
+            .next_session
+            .checked_add(1)
+            .expect("session identity space exhausted");
+        state.sessions.insert(
+            id,
+            Session {
+                kind: SessionKind::InteractiveAndroidShell,
+                lifecycle: SessionLifecycle::Idle,
+                execution: None,
+                binding: Some(binding),
+            },
+        );
+        self.note_metadata_changed();
+        Ok(id)
+    }
+
+    /// Queues bytes once for a live Android shell. Success means locally queued;
+    /// it does not confirm that Android consumed the bytes.
+    pub async fn queue_android_shell_input(
+        &self,
+        session_id: SessionId,
+        execution_id: ExecutionId,
+        bytes: &[u8],
+    ) -> Result<u64, TerminalError> {
+        self.android_shell_control(session_id, execution_id)
+            .await?
+            .stdin(bytes)
+            .map_err(map_android_shell_input_error)
+    }
+
+    pub async fn resize_android_shell(
+        &self,
+        session_id: SessionId,
+        execution_id: ExecutionId,
+        rows: u16,
+        columns: u16,
+    ) -> Result<(), TerminalError> {
+        self.android_shell_control(session_id, execution_id)
+            .await?
+            .resize(rows, columns)
+            .map_err(map_android_shell_input_error)
+    }
+
+    async fn android_shell_control(
+        &self,
+        session_id: SessionId,
+        execution_id: ExecutionId,
+    ) -> Result<device::InteractiveShellControl, TerminalError> {
+        let mut control = {
+            let state = self.state.lock().await;
+            let session = state
+                .sessions
+                .get(&session_id)
+                .ok_or(TerminalError::InvalidSession)?;
+            if session.kind != SessionKind::InteractiveAndroidShell {
+                return Err(TerminalError::WrongSessionScope);
+            }
+            let record = session
+                .execution
+                .as_ref()
+                .filter(|record| record.snapshot.borrow().id == execution_id)
+                .ok_or(TerminalError::InvalidExecution)?;
+            if record.snapshot.borrow().cleanup != CleanupState::Running {
+                return Err(TerminalError::InputClosed);
+            }
+            let binding = session
+                .binding
+                .as_ref()
+                .ok_or(TerminalError::WrongSessionScope)?;
+            match device::refresh_binding(binding) {
+                device::BindingCheck::Valid(_) => {}
+                device::BindingCheck::TemporarilyUnavailable(reason) => {
+                    return Err(device::DeviceBindingError::TemporarilyUnavailable(reason).into());
+                }
+                device::BindingCheck::Invalidated(reason) => {
+                    return Err(device::DeviceBindingError::Invalidated(reason).into());
+                }
+            }
+            record
+                .android_shell_control
+                .clone()
+                .ok_or(TerminalError::InputClosed)?
+        };
+        if let Some(control) = control.borrow().clone() {
+            return Ok(control);
+        }
+        timeout(ANDROID_SHELL_CONTROL_TIMEOUT, async {
+            loop {
+                control
+                    .changed()
+                    .await
+                    .map_err(|_| TerminalError::InputClosed)?;
+                if let Some(control) = control.borrow().clone() {
+                    return Ok(control);
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(TerminalError::InputClosed))
     }
 
     async fn create_session_kind(&self, kind: SessionKind) -> Result<SessionId, TerminalError> {
@@ -1439,6 +1699,25 @@ impl TerminalManager {
             }
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             ExecutionWork::LocalShell(_) if session.kind == SessionKind::LocalInteractiveShell => {}
+            ExecutionWork::AndroidShell { binding, .. }
+                if session.kind == SessionKind::InteractiveAndroidShell
+                    && session
+                        .binding
+                        .as_ref()
+                        .is_some_and(|current| current.same_identity(binding)) =>
+            {
+                match device::refresh_binding(binding) {
+                    device::BindingCheck::Valid(_) => {}
+                    device::BindingCheck::TemporarilyUnavailable(reason) => {
+                        return Err(
+                            device::DeviceBindingError::TemporarilyUnavailable(reason).into()
+                        );
+                    }
+                    device::BindingCheck::Invalidated(reason) => {
+                        return Err(device::DeviceBindingError::Invalidated(reason).into());
+                    }
+                }
+            }
             #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
             ExecutionWork::LocalShellFixture(_, _, _, _)
                 if session.kind == SessionKind::LocalInteractiveShell => {}
@@ -1482,6 +1761,10 @@ impl TerminalManager {
             ExecutionWork::LocalShell(control) => Some(control.clone()),
             #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
             ExecutionWork::LocalShellFixture(control, _, _, _) => Some(control.clone()),
+            _ => None,
+        };
+        let android_shell_control = match &work {
+            ExecutionWork::AndroidShell { control, .. } => Some(control.subscribe()),
             _ => None,
         };
         let mapping_control = match &work {
@@ -1605,6 +1888,24 @@ impl TerminalManager {
                 })
                 .await
                 .unwrap_or(ExecutionOutcome::Failed),
+                ExecutionWork::AndroidShell {
+                    binding,
+                    rows,
+                    columns,
+                    activation,
+                    control,
+                } => {
+                    device::run_android_shell(
+                        binding,
+                        rows,
+                        columns,
+                        activation,
+                        control,
+                        worker_output.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await
+                }
                 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
                 ExecutionWork::LocalShellFixture(control, program, args, mode) => {
                     local::start_fixture(
@@ -1657,6 +1958,7 @@ impl TerminalManager {
             output: output.clone(),
             delivery: delivery_rx.clone(),
             local_control,
+            android_shell_control,
             mapping_control,
         });
         session.lifecycle = SessionLifecycle::Executing;

@@ -620,6 +620,10 @@ const shell = readFileSync(
 	new URL('../src/lib/components/terminal/TerminalWorkspace.svelte', import.meta.url),
 	'utf8'
 );
+const commandEntry = readFileSync(
+	new URL('../src/lib/components/terminal/CommandEntry.svelte', import.meta.url),
+	'utf8'
+);
 const terminalPanel = readFileSync(
 	new URL('../src/lib/components/layout/TerminalPanel.svelte', import.meta.url),
 	'utf8'
@@ -653,8 +657,13 @@ assert.match(
 );
 assert.match(
 	state,
-	/for \(const session of next\.sessions\) \{\s*if \(session\.kind !== 'localInteractiveShell'\) provisionSessionStore\(session\.id\);\s*\}/,
-	'interactive terminal sessions are excluded from managed plain-text scrollback stores'
+	/function isInteractiveSession\(kind: TerminalSessionSnapshot\['kind'\]\): boolean \{\s*return kind === 'localInteractiveShell' \|\| kind === 'interactiveAndroidShell';\s*\}/,
+	'interactive session classification includes both local and Android shells'
+);
+assert.match(
+	state,
+	/for \(const session of next\.sessions\) \{\s*if \(!isInteractiveSession\(session\.kind\)\) provisionSessionStore\(session\.id\);\s*\}/,
+	'managed plain-text scrollback stores are provisioned only for non-interactive sessions'
 );
 assert.match(
 	state,
@@ -703,9 +712,19 @@ assert.match(
 	'output processing and acknowledgement failures cancel only their owning execution'
 );
 assert.match(state, /releaseTerminalConsumer\(oldId\)/, 'orderly disposal releases the lease');
-assert.ok(
-	state.indexOf('await startTerminalExecution(') < state.indexOf('await activateTerminalOutput('),
-	'output activation follows the execution subscription response'
+assert.match(
+	state,
+	/const subscription = await startTerminalExecution\([\s\S]*?await activateTerminalOutput\(consumerId, sessionId, subscription\.executionId\)/,
+	'managed output activation follows its execution subscription response'
+);
+const androidShellCreation = state.slice(
+	state.indexOf('async function createAndroidShellSession'),
+	state.indexOf('async function createLocalShellSession')
+);
+assert.match(
+	androidShellCreation,
+	/subscription = await createAndroidShellTerminalSession\([\s\S]*?attachStreamChannel\(stream, null\);[\s\S]*?activateAfterRendererReady\([\s\S]*?await activateTerminalOutput\(owner, stream!\.sessionId, stream!\.executionId\)/,
+	'Android shell output activation follows renderer registration and readiness'
 );
 assert.match(
 	state,
@@ -724,8 +743,18 @@ assert.match(
 );
 assert.match(
 	shell,
-	/\$adb[\s\S]*?oninput=\{\(event\) => handleCommandInput\(event\.currentTarget\.value\)\}/,
-	'managed command input has a permanent adb prefix and normalizes pasted full commands'
+	/prefix="\$adb"[\s\S]*?onValueChange=\{handleCommandInput\}/,
+	'managed command entry retains the permanent adb prefix and its managed input handler'
+);
+assert.match(
+	commandEntry,
+	/oninput=\{\(event\) => onValueChange\(event\.currentTarget\.value\)\}/,
+	'shared command entry forwards text edits to the owning terminal handler'
+);
+assert.match(
+	shell,
+	/function handleCommandInput\(value: string\) \{\s*command = editableManagedCommand\(value, boundSerial, boundPromptIdentity\);\s*\}/,
+	'managed command entry still normalizes pasted full commands against its fixed prefix'
 );
 assert.match(
 	shell,
@@ -788,6 +817,11 @@ assert.match(
 	/adb_terminal_create_local_session/,
 	'local shell creation has a typed IPC wrapper'
 );
+assert.match(
+	ipc,
+	/createAndroidShellTerminalSession[\s\S]*?adb_terminal_create_android_shell_session/,
+	'Android shell creation has a typed IPC wrapper'
+);
 assert.match(ipc, /adb_terminal_write_input/, 'interactive input has a typed IPC wrapper');
 assert.match(ipc, /adb_terminal_resize/, 'interactive resize has a typed IPC wrapper');
 assert.match(
@@ -834,13 +868,18 @@ assert.match(
 );
 assert.match(
 	shell,
-	/title=\{`Bound to \$\{sanitizeTerminalText\(boundSerial\)\}`\}/,
-	'full bound serial remains accessible'
+	/prefixTitle=\{boundSerial \? `\$adb@\$\{sanitizeTerminalText\(boundSerial\)\}` : '\$adb'\}/,
+	'managed command entry receives the full bound serial for its prefix tooltip'
+);
+assert.match(
+	commandEntry,
+	/title=\{prefixTitle\}/,
+	'full bound serial remains accessible through the shared command-entry tooltip'
 );
 assert.match(
 	shell,
-	/visible=\{selected\.kind === 'localInteractiveShell' && selected\.id === localSession\.id\}/,
-	'local renderers stay mounted across managed-session selection'
+	/terminalState\.sessions\.filter\(\(item\) => item\.kind === 'localInteractiveShell' \|\| item\.kind === 'interactiveAndroidShell'\)[\s\S]*?<InteractiveTerminal[\s\S]*?visible=\{\(selected\.kind === 'localInteractiveShell' \|\|\s*selected\.kind === 'interactiveAndroidShell'\) &&\s*selected\.id === localSession\.id\}/,
+	'interactive renderers stay mounted across managed-session selection and only expose the selected interactive session'
 );
 assert.match(
 	shell,

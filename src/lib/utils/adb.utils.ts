@@ -27,6 +27,7 @@ import type {
 	TerminalSessionSnapshot,
 	TerminalStartExecutionRequest,
 	CreateLocalTerminalSessionRequest,
+	CreateAndroidShellTerminalSessionRequest,
 	LocalShellAvailability,
 	TerminalInputAcceptance,
 	WriteTerminalInputRequest,
@@ -357,6 +358,16 @@ export function createLocalTerminalSession(
 	output: Channel<TerminalOutputEnvelope>
 ): Promise<TerminalOutputSubscription> {
 	return invoke<TerminalOutputSubscription>('adb_terminal_create_local_session', {
+		request,
+		output
+	});
+}
+
+export function createAndroidShellTerminalSession(
+	request: CreateAndroidShellTerminalSessionRequest,
+	output: Channel<TerminalOutputEnvelope>
+): Promise<TerminalOutputSubscription> {
+	return invoke<TerminalOutputSubscription>('adb_terminal_create_android_shell_session', {
 		request,
 		output
 	});
