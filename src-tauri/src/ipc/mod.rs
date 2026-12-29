@@ -2,6 +2,7 @@ pub mod connectivity;
 pub mod discovery;
 pub mod installer;
 pub mod mdns;
+pub mod package_manager;
 pub mod port_mapping;
 pub mod runtime;
 pub mod server;

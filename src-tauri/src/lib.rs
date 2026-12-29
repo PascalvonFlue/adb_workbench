@@ -20,12 +20,18 @@ pub fn run() {
         .manage(Arc::new(TrackerSupervisor::new()))
         .manage(connectivity_gate.clone())
         .manage(ShutdownState::default())
+        .manage(ipc::package_manager::PackageRequestControl::default())
         .setup(move |app| {
             let config_dir = app.path().app_config_dir()?;
             let data_dir = app.path().app_data_dir()?;
             let runtime = std::sync::Arc::new(RuntimeManager::new(config_dir, data_dir)?);
             let server = Arc::new(ServerSupervisor::new(runtime));
             app.manage(server.clone());
+            let package_service = Arc::new(adb::package_manager::PackageManagerService::new(
+                server.clone(),
+                app.state::<Arc<TrackerSupervisor>>().inner().clone(),
+            ));
+            app.manage(package_service);
             let terminal_manager = Arc::new(terminal::TerminalManager::with_gate_and_app(
                 connectivity_gate.clone(),
                 Some(app.handle().clone()),
@@ -74,6 +80,9 @@ pub fn run() {
             ipc::server::adb_server_stop,
             ipc::server::adb_server_restart,
             ipc::mdns::adb_mdns_discover,
+            ipc::package_manager::adb_package_list,
+            ipc::package_manager::adb_package_detail,
+            ipc::package_manager::adb_package_cancel,
             ipc::port_mapping::adb_list_forward_mappings,
             ipc::port_mapping::adb_list_reverse_mappings,
             ipc::port_mapping::adb_create_forward_mapping,

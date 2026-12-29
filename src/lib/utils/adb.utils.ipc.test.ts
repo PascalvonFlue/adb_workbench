@@ -5,11 +5,16 @@ import type {
 	AdbRuntimeSnapshot,
 	AdbRuntimeValidation,
 	ConnectivityResult,
-	MappingInvalidationEvent
+	MappingInvalidationEvent,
+	PackageDeviceIdentity,
+	PackageDetailResponse,
+	PackageListResponse
 } from '#lib/types/adb.types.ts';
 import { connectivityState } from '#lib/state/connectivity.state.svelte.ts';
 import {
 	getAdbRuntimeSnapshot,
+	inspectDevicePackage,
+	listDevicePackages,
 	listenPortMappingInvalidation,
 	refreshAdbRuntime,
 	validateCustomAdbRuntime
@@ -111,6 +116,74 @@ test('clears mock state between tests', async () => {
 	const ipc = mockTauriIpc({ adb_runtime_snapshot: () => runtime });
 	await expect(getAdbRuntimeSnapshot()).resolves.toEqual(runtime);
 	ipc.assertNoUnexpected();
+});
+
+test('package wrappers preserve continuity identity and expose explicit cancellation', async () => {
+	const randomUuid = vi.spyOn(crypto, 'randomUUID');
+	randomUuid
+		.mockReturnValueOnce('00000000-0000-4000-8000-000000000001')
+		.mockReturnValueOnce('00000000-0000-4000-8000-000000000002');
+	const device: PackageDeviceIdentity = {
+		serial: 'SYNTHETIC_PACKAGE_DEVICE',
+		transportId: 37,
+		trackerContinuityId: '9',
+		serverContinuityId: '4',
+		deviceContinuityId: '12'
+	};
+	const list: PackageListResponse = {
+		device,
+		packages: [
+			{
+				packageId: 'android',
+				userId: 0,
+				versionCode: '18446744073709551615',
+				sourcePath: null,
+				classification: 'unknown',
+				enabledState: 'disabled'
+			}
+		]
+	};
+	const detail: PackageDetailResponse = {
+		device,
+		detail: {
+			packageId: 'android',
+			userId: 0,
+			availability: 'unavailable',
+			apkPaths: [],
+			versionName: null
+		}
+	};
+	const ipc = mockTauriIpc({
+		adb_package_list: (args) => {
+			expect(args).toEqual({
+				requestId: '00000000-0000-4000-8000-000000000001',
+				device
+			});
+			return { status: 'success', data: list };
+		},
+		adb_package_detail: (args) => {
+			expect(args).toEqual({
+				requestId: '00000000-0000-4000-8000-000000000002',
+				device,
+				packageId: 'android'
+			});
+			return { status: 'success', data: detail };
+		},
+		adb_package_cancel: (args) => {
+			expect(args).toEqual({ requestId: '00000000-0000-4000-8000-000000000001' });
+			return true;
+		}
+	});
+
+	const listRequest = listDevicePackages(device);
+	await expect(listRequest.promise).resolves.toEqual({ status: 'success', data: list });
+	await expect(listRequest.cancel()).resolves.toBe(true);
+	const detailRequest = inspectDevicePackage(device, 'android');
+	await expect(detailRequest.promise).resolves.toEqual({ status: 'success', data: detail });
+	expect(listRequest.requestId).toBe('00000000-0000-4000-8000-000000000001');
+	expect(detailRequest.requestId).toBe('00000000-0000-4000-8000-000000000002');
+	ipc.assertNoUnexpected();
+	randomUuid.mockRestore();
 });
 
 test('integrates the production rune state with a typed mocked IPC response', async () => {

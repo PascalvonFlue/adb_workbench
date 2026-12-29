@@ -26,6 +26,8 @@ pub fn handle_run_event(app: &AppHandle, event: RunEvent) {
         // Synchronously close the IPC and manager admission gates before handing off cleanup.
         app.state::<Arc<TerminalIpcBridge>>().begin_shutdown();
         app.state::<Arc<TerminalManager>>().begin_shutdown();
+        app.state::<crate::ipc::package_manager::PackageRequestControl>()
+            .begin_shutdown();
 
         let app = app.clone();
 

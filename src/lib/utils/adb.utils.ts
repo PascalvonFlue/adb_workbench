@@ -13,6 +13,10 @@ import type {
 	MappingInvalidationEvent,
 	MdnsDiscoveryResponse,
 	PortMappingSnapshot,
+	PackageDeviceIdentity,
+	PackageDetailResponse,
+	PackageListResponse,
+	PackageOperationResponse,
 	TrackerSnapshot
 } from '#lib/types/adb.types.ts';
 import type {
@@ -78,6 +82,37 @@ export function listenPortMappingInvalidation(
 	return listen<MappingInvalidationEvent>('adb://port-mapping-invalidated', (event) =>
 		handler(event.payload)
 	);
+}
+
+export interface PackageIpcRequest<T> {
+	requestId: string;
+	promise: Promise<PackageOperationResponse<T>>;
+	cancel: () => Promise<boolean>;
+}
+
+function packageIpcRequest<T>(
+	command: 'adb_package_list' | 'adb_package_detail',
+	args: Record<string, unknown>
+): PackageIpcRequest<T> {
+	const requestId = crypto.randomUUID();
+	return {
+		requestId,
+		promise: invoke<PackageOperationResponse<T>>(command, { ...args, requestId }),
+		cancel: () => invoke<boolean>('adb_package_cancel', { requestId })
+	};
+}
+
+export function listDevicePackages(
+	device: PackageDeviceIdentity
+): PackageIpcRequest<PackageListResponse> {
+	return packageIpcRequest('adb_package_list', { device });
+}
+
+export function inspectDevicePackage(
+	device: PackageDeviceIdentity,
+	packageId: string
+): PackageIpcRequest<PackageDetailResponse> {
+	return packageIpcRequest('adb_package_detail', { device, packageId });
 }
 
 export function getAdbRuntimeSnapshot(): Promise<AdbRuntimeSnapshot> {

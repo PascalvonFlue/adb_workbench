@@ -177,6 +177,69 @@ export interface DeviceContinuityEvidence {
 	continuityId: string;
 }
 
+export interface PackageDeviceIdentity {
+	serial: string;
+	transportId: number;
+	trackerContinuityId: string;
+	serverContinuityId: string;
+	deviceContinuityId: string;
+}
+
+export type PackageClassification = 'system' | 'thirdParty' | 'unknown';
+export type PackageEnabledState = 'enabled' | 'disabled' | 'unknown';
+export type PackageAvailability = 'available' | 'unavailable';
+
+export interface PackageListItem {
+	packageId: string;
+	userId: 0;
+	versionCode: string | null;
+	sourcePath: string | null;
+	classification: PackageClassification;
+	enabledState: PackageEnabledState;
+}
+
+export interface PackageListResponse {
+	device: PackageDeviceIdentity;
+	packages: PackageListItem[];
+}
+
+export interface PackageDetail {
+	packageId: string;
+	userId: 0;
+	availability: PackageAvailability;
+	apkPaths: string[];
+	versionName: null;
+}
+
+export interface PackageDetailResponse {
+	device: PackageDeviceIdentity;
+	detail: PackageDetail;
+}
+
+export type PackageOperationError =
+	| 'invalidRequestId'
+	| 'shuttingDown'
+	| 'invalidPackageIdentifier'
+	| 'invalidDeviceIdentity'
+	| 'deviceInvalidated'
+	| 'serverUnavailable'
+	| 'serverContinuityChanged'
+	| 'trackerContinuityChanged'
+	| 'operationInProgress'
+	| 'shellV2Unsupported'
+	| 'shellServiceRejected'
+	| 'transportFailed'
+	| 'protocolFailed'
+	| 'commandFailed'
+	| 'packagePathUnsupported'
+	| 'outputLimitExceeded'
+	| 'timedOut'
+	| 'cancelled'
+	| 'malformedResponse';
+
+export type PackageOperationResponse<T> =
+	{ status: 'success'; data: T } | { status: 'error'; data: PackageOperationError };
+
 export type AdbServerStatusKind =
 	| 'reachable'
 	| 'discoveryUnsupported'

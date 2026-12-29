@@ -7,6 +7,7 @@ pub mod error;
 pub mod executor;
 pub mod installer;
 pub mod mdns;
+pub(crate) mod package_manager;
 pub mod port_mapping;
 pub mod protocol;
 pub mod resolver;
